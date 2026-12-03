@@ -1383,7 +1383,7 @@ func TestAntigravityContinuationNativeCompactFilterAbortsWithZeroUpstreamCalls(t
 	doc := ojson.NewDoc(rawCompact)
 	req := cliproxyexecutor.Request{Model: "gemini-3-flash", Payload: rawCompact}
 	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity, ResponseFormat: sdktranslator.FormatAntigravity}
-	ctx := helps.WithPayloadFinalizer(context.Background(), helps.NewPayloadFinalizerWithSourceModels(cfg, exec.Identifier(), "gemini-3-flash", "antigravity", "request", rawCompact, req, opts, "gemini-3-flash"))
+	ctx := helps.WithPayloadFinalizer(context.Background(), helps.NewPayloadFinalizerWithSourceModels(cfg, exec.Identifier(), "gemini-3-flash", "antigravity", "request", rawCompact, req, opts, auth, "gemini-3-flash"))
 	_, _, errBuild := exec.buildRequestForModelDoc(ctx, auth, "ya29.test", cliproxyauth.AntigravityModelSelection{ID: "gemini-3-flash"}, doc, false, "", srv.URL)
 	if errBuild == nil || !strings.Contains(errBuild.Error(), "continuationToken") {
 		t.Fatalf("buildRequestForModelDoc() error = %v, want continuationToken filter error", errBuild)
