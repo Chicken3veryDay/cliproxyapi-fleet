@@ -156,7 +156,7 @@ func (m *Manager) readySubscriptionRetries(ctx context.Context, model string, op
 		if cause == nil || ready[provider] != nil || !isSubscriptionTier(auth) {
 			continue
 		}
-		if !eligibility.allows(auth) || (pinnedAuthID != "" && auth.ID != pinnedAuthID) || round >= effectiveRequestRetryLimit(auth, defaultRetry) {
+		if !eligibility.allows(auth, model) || (pinnedAuthID != "" && auth.ID != pinnedAuthID) || round >= effectiveRequestRetryLimit(auth, defaultRetry) {
 			continue
 		}
 		if _, ok := m.executorLocked(provider); !ok {
