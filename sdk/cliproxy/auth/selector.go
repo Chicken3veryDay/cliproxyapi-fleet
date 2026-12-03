@@ -1786,6 +1786,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		if errAvailable != nil {
 			return nil, errAvailable
 		}
+		fallbackAuths = preferSubscriptions(fallbackAuths)
 		return s.pickWithAffinityReservation(ctx, provider, model, opts, fallbackAuths, nil, &reservation)
 	}
 

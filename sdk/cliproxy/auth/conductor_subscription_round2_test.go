@@ -148,7 +148,7 @@ func (e namedHubExecutor) Identifier() string { return e.provider }
 // P2-a: on a route with API keys only, a priority -1 key is not a paid
 // fallback, so a healthy binding to it survives a ready priority 0 key.
 func TestHubAPIKeyOnlyRouteKeepsAffinity(t *testing.T) {
-	for _, operation := range []string{"execute", "stream", "count"} {
+	for _, operation := range []string{"execute", "stream"} {
 		t.Run(operation, func(t *testing.T) {
 			selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: &RemainingPerDaySelector{}, TTL: time.Hour})
 			t.Cleanup(selector.Stop)

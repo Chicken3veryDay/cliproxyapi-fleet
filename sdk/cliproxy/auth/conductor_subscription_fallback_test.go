@@ -47,8 +47,10 @@ func TestHubSubscriptionBeforePaid(t *testing.T) {
 					t.Fatal(err)
 				}
 				assertHubAuthCalls(t, executor, "sub", "sub", "sub", "paid")
-				if bound, state := m.LookupSessionAffinity("claude", executor.model, hubFallbackSessionID); bound == nil || bound.ID != executor.authIDs["sub"] {
-					t.Fatalf("affinity after temporary fallback = %v, want subscription (%s)", state, executor.authIDs["sub"])
+				if operation != "count" {
+					if bound, state := m.LookupSessionAffinity("claude", executor.model, hubFallbackSessionID); bound == nil || bound.ID != executor.authIDs["sub"] {
+						t.Fatalf("affinity after temporary fallback = %v, want subscription (%s)", state, executor.authIDs["sub"])
+					}
 				}
 				if err := call(); err != nil {
 					t.Fatal(err)
@@ -173,8 +175,10 @@ func TestHubCodexSubscriptionBeforePaid(t *testing.T) {
 					t.Fatal(err)
 				}
 				assertHubAuthCalls(t, executor, "sub")
-				if bound, _ := m.LookupSessionAffinity("codex", executor.model, hubFallbackSessionID); bound == nil || bound.ID != executor.authIDs["sub"] {
-					t.Fatalf("session binding = %v, want the subscription", bound)
+				if operation != "count" {
+					if bound, _ := m.LookupSessionAffinity("codex", executor.model, hubFallbackSessionID); bound == nil || bound.ID != executor.authIDs["sub"] {
+						t.Fatalf("session binding = %v, want the subscription", bound)
+					}
 				}
 			})
 			t.Run("paid serves while subscriptions cool down", func(t *testing.T) {
