@@ -1,12 +1,23 @@
 package openai
 
 import (
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+
+	"github.com/gin-gonic/gin"
 	codexmodels "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/models"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	responsesclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/claude/openai/responses"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 )
 
 func (h *OpenAIAPIHandler) codexClientModelsResponse(clientVersion ...string) map[string]any {
+	return h.codexClientModelsResponseForModels(h.Models(), clientVersion...)
+}
+
+func (h *OpenAIAPIHandler) codexClientModelsResponseForModels(models []map[string]any, clientVersion ...string) map[string]any {
 	version := ""
 	if len(clientVersion) > 0 {
 		version = clientVersion[0]
@@ -26,7 +37,41 @@ func (h *OpenAIAPIHandler) codexClientModelsResponse(clientVersion ...string) ma
 		toolSearchCapabilityForModel = h.SupportsNativeToolSearchModel
 	}
 	modelRegistry := registry.GetGlobalRegistry()
-	return codexmodels.BuildResponseForClientWithToolCapabilities(h.Models(), modelRegistry.GetModelProviders, modelRegistry.GetResponsesWebSearchCapability, applyPatchCapabilityForModel, toolSearchCapabilityForModel, optimizeMultiAgentV2, version)
+	return codexmodels.BuildResponseForClientWithToolCapabilities(models, modelRegistry.GetModelProviders, modelRegistry.GetResponsesWebSearchCapability, applyPatchCapabilityForModel, toolSearchCapabilityForModel, optimizeMultiAgentV2, version)
+}
+
+func (h *OpenAIAPIHandler) codexProviderModels() []map[string]any {
+	modelRegistry := registry.GetGlobalRegistry()
+	allModels := h.Models()
+	filtered := make([]map[string]any, 0, len(allModels))
+	for _, model := range allModels {
+		id, _ := model["id"].(string)
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if slices.Contains(modelRegistry.GetModelProviders(id), "codex") {
+			filtered = append(filtered, model)
+		}
+	}
+	return filtered
+}
+
+// CodexModels handles the /v1/codex/models endpoint, returning the Codex client
+// model catalog restricted to models served by the codex provider.
+func (h *OpenAIAPIHandler) CodexModels(c *gin.Context) {
+	clientVersion := c.Query("client_version")
+	body, errMarshal := codexmodels.MarshalCompact(h.codexClientModelsResponseForModels(h.codexProviderModels(), clientVersion))
+	if errMarshal != nil {
+		c.JSON(http.StatusInternalServerError, handlers.ErrorResponse{
+			Error: handlers.ErrorDetail{
+				Message: fmt.Sprintf("Failed to encode model list: %v", errMarshal),
+				Type:    "server_error",
+			},
+		})
+		return
+	}
+	h.WriteModelListResponse(c, h.HandlerType(), body)
 }
 
 // CodexClientModelsResponse builds a Codex client model response.
