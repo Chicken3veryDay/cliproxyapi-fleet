@@ -83,12 +83,18 @@ func TestCodexResponsesNeverToldToWaitWhenNoCredentialCanServe(t *testing.T) {
 		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
 	}
 	router := gin.New()
-	router.POST("/v1/responses", NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)).Responses)
+	h := NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager))
+	router.POST("/v1/responses", h.Responses)
+	router.POST("/v1/responses/compact", h.Compact)
 
-	for i, stream := range []bool{true, true, false} {
+	for i, stream := range []bool{true, true, false, false} {
+		path := "/v1/responses"
+		if i == 3 {
+			path = "/v1/responses/compact"
+		}
 		body := `{"model":"` + noLongWaitModel + `","input":"hi","stream":` + strconv.FormatBool(stream) + `}`
 		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)))
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
 		got := rec.Body.String()
 		t.Logf("request %d: status=%d retry-after=%q body=%s", i+1, rec.Code, rec.Header().Get("Retry-After"), got)
 		if rec.Code != http.StatusBadRequest {
