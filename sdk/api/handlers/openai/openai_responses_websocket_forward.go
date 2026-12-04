@@ -510,6 +510,13 @@ func writeResponsesWebsocketTerminalError(
 	errMsg *interfaces.ErrorMessage,
 	payload []byte,
 ) ([]byte, bool, error) {
+	// A long no-credential wait ends the turn with a 400 frame and a clean
+	// close; a bare socket reset makes Codex reconnect and retry instead.
+	closeCode := 0
+	if failFast := handlers.ResponsesFailFast(errMsg); failFast != errMsg && len(payload) == 0 {
+		errMsg = failFast
+		closeCode = websocket.CloseNormalClosure
+	}
 	if !shouldExposeResponsesUpstreamError(errMsg) {
 		// Keep the upstream reason in the request-log timeline even though the client
 		// only observes a closed connection, otherwise silent failures are
@@ -543,7 +550,7 @@ func writeResponsesWebsocketTerminalError(
 	if isOverload {
 		wrote, errClose = writer.closeWithPayloadAndCloseFrame(payload, websocket.CloseTryAgainLater, responsesWebsocketOverloadCloseReason(errMsg, payload))
 	} else {
-		wrote, errClose = writer.closeWithPayload(payload)
+		wrote, errClose = writer.closeWithPayloadAndCloseFrame(payload, closeCode, "")
 	}
 	if wrote && wsTimelineLog != nil {
 		wsTimelineLog.Append("response", payload, time.Now())

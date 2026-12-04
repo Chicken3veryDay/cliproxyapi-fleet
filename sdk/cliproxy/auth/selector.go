@@ -105,9 +105,9 @@ const (
 	blockReasonOther
 )
 
-// usageLimitCooldownThreshold is the shortest cooldown reported to clients as a
+// UsageLimitCooldownThreshold is the shortest cooldown reported to clients as a
 // usage limit (a terminal error) rather than a retryable rate limit.
-const usageLimitCooldownThreshold = 5 * time.Minute
+const UsageLimitCooldownThreshold = 5 * time.Minute
 
 type modelCooldownError struct {
 	model          string
@@ -192,7 +192,7 @@ func (e *modelCooldownError) Error() string {
 	if e.provider != "" {
 		errorBody["provider"] = e.provider
 	}
-	if e.resetIn >= usageLimitCooldownThreshold {
+	if e.resetIn >= UsageLimitCooldownThreshold {
 		// Codex retries a 429 after its Retry-After unless error.type is
 		// usage_limit_reached, so a multi-hour cooldown would park the turn for hours.
 		errorBody["type"] = "usage_limit_reached"

@@ -1061,7 +1061,7 @@ func (h *OpenAIResponsesAPIHandler) Compact(c *gin.Context) {
 	resp, upstreamHeaders, errMsg := h.ExecuteWithAuthManager(cliCtx, h.HandlerType(), modelName, rawJSON, "responses/compact")
 	stopKeepAlive()
 	if errMsg != nil {
-		h.WriteErrorResponse(c, errMsg)
+		h.WriteErrorResponse(c, handlers.ResponsesFailFast(errMsg))
 		cliCancel(errMsg.Error)
 		return
 	}
@@ -1087,7 +1087,7 @@ func (h *OpenAIResponsesAPIHandler) handleNonStreamingResponse(c *gin.Context, r
 	resp, upstreamHeaders, errMsg := h.ExecuteWithAuthManager(cliCtx, h.HandlerType(), modelName, rawJSON, "")
 	stopKeepAlive()
 	if errMsg != nil {
-		h.WriteErrorResponse(c, errMsg)
+		h.WriteErrorResponse(c, handlers.ResponsesFailFast(errMsg))
 		cliCancel(errMsg.Error)
 		return
 	}
@@ -1469,7 +1469,7 @@ func sanitizeResponsesInitialErrorMessage(errMsg *interfaces.ErrorMessage) *inte
 	if errMsg != nil && errMsg.DirectResponse {
 		return errMsg
 	}
-	return sanitizeResponsesStreamErrorMessage(errMsg)
+	return sanitizeResponsesStreamErrorMessage(handlers.ResponsesFailFast(errMsg))
 }
 
 func sanitizeResponsesStreamErrorMessage(errMsg *interfaces.ErrorMessage) *interfaces.ErrorMessage {

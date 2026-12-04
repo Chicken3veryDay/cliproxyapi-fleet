@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
@@ -114,6 +116,43 @@ func enrichAuthSelectionError(err error, providers []string, model string) error
 		return coreauth.WithCause(enriched, cause)
 	}
 	return enriched
+}
+
+// ResponsesFailFast rewrites a no-credential error whose earliest recovery is
+// at least coreauth.UsageLimitCooldownThreshold away into a 400 that names the
+// cause and carries no Retry-After. Codex sleeps out any 5xx/429 Retry-After
+// without telling the user and retries 403, so on the OpenAI Responses route a
+// long wait must end the turn instead. Short waits and the pure quota
+// cooldown (429 usage_limit_reached) are returned unchanged, as is anything
+// that is not a credential-selection failure.
+func ResponsesFailFast(msg *interfaces.ErrorMessage) *interfaces.ErrorMessage {
+	if msg == nil || msg.DirectResponse || !isAuthSelectionUnavailable(msg.Error) {
+		return msg
+	}
+	seconds, errParse := strconv.Atoi(coreauth.SafeResponseHeaders(msg.Error).Get("Retry-After"))
+	wait := time.Duration(seconds) * time.Second
+	if errParse != nil || wait < coreauth.UsageLimitCooldownThreshold {
+		return msg
+	}
+	failFast := *msg
+	failFast.StatusCode = http.StatusBadRequest
+	failFast.Error = fmt.Errorf("%s; no credential can serve this request for another %s", strings.TrimSpace(msg.Error.Error()), wait.Round(time.Minute))
+	failFast.Addon = withoutRetryAfter(msg.Addon)
+	failFast.Headers = withoutRetryAfter(msg.Headers)
+	return &failFast
+}
+
+func withoutRetryAfter(headers http.Header) http.Header {
+	if headers == nil {
+		return nil
+	}
+	kept := headers.Clone()
+	for key := range kept {
+		if canonical := http.CanonicalHeaderKey(key); canonical == "Retry-After" || canonical == "Retry-After-Ms" {
+			delete(kept, key)
+		}
+	}
+	return kept
 }
 
 // WriteErrorResponse writes an error message to the response writer using the HTTP status embedded in the message.
