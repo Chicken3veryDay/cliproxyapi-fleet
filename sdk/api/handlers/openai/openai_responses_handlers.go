@@ -1190,7 +1190,7 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 			if committed || framer.dataFrames > 0 {
 				stopKeepAlive()
 				stopWaitKeepAlive()
-				safeErrMsg := sanitizeResponsesStreamErrorMessage(errMsg)
+				safeErrMsg := sanitizeResponsesStreamErrorMessage(handlers.ResponsesFailFast(errMsg))
 				commitSSE()
 				if initialOutput.Len() > 0 {
 					if errWrite := writeResponsesSSEChunk(c.Writer, initialOutput.Bytes()); errWrite != nil {
