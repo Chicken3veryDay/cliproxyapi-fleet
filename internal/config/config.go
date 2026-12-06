@@ -58,6 +58,9 @@ type Config struct {
 	// CredentialInFlight configures credential observation snapshots.
 	CredentialInFlight CredentialInFlightConfig `yaml:"credential-in-flight" json:"credential-in-flight"`
 
+	// ConcurrencyQueue configures the adaptive per-upstream concurrency queue.
+	ConcurrencyQueue ConcurrencyQueueConfig `yaml:"concurrency-queue,omitempty" json:"concurrency-queue,omitempty"`
+
 	// RemoteManagement nests management-related options under 'remote-management'.
 	RemoteManagement RemoteManagement `yaml:"remote-management" json:"-"`
 

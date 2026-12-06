@@ -790,7 +790,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 		var streamResult *cliproxyexecutor.StreamResult
 		errStream := errIntercept
 		if errStream == nil {
-			streamResult, errStream = executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
+			streamResult, errStream = m.executeStreamWithConcurrencySlot(attemptCtx, executor, auth, provider, execReq, execOpts)
 		}
 		syncActiveAuth()
 		errStream = normalizeSubscriptionTransport(attemptCtx, auth, errStream)
@@ -824,7 +824,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 					activeAuth.Store(auth)
 					attemptCtx = startAttempt(execCtx)
 					startRetry := time.Now()
-					streamResult, errStream = executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
+					streamResult, errStream = m.executeStreamWithConcurrencySlot(attemptCtx, executor, auth, provider, execReq, execOpts)
 					syncActiveAuth()
 					errStream = normalizeSubscriptionTransport(attemptCtx, auth, errStream)
 					errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
@@ -907,6 +907,26 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 		var preRefreshBootstrapHeaders http.Header
 		buffered, closed, bootstrapErr := readStreamBootstrap(attemptCtx, streamResult.Chunks)
 		bootstrapErr = markUpstreamExecutionAttemptFromContext(attemptCtx, bootstrapErr)
+		for bootstrapErr != nil {
+			requeueCtx, requeued := m.requeueStreamBootstrap(execCtx, streamResult, bootstrapErr)
+			if !requeued {
+				break
+			}
+			abandonAttempt(streamResult)
+			attemptCtx = startAttempt(requeueCtx)
+			streamResult, errStream = m.executeStreamWithConcurrencySlot(attemptCtx, executor, auth, provider, execReq, execOpts)
+			syncActiveAuth()
+			errStream = normalizeSubscriptionTransport(attemptCtx, auth, errStream)
+			streamResult, errStream = validateStreamResult(streamResult, errStream)
+			if errStream != nil {
+				abandonAttempt(streamResult)
+				bootstrapErr = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
+				streamResult = &cliproxyexecutor.StreamResult{}
+				break
+			}
+			buffered, closed, bootstrapErr = readStreamBootstrap(attemptCtx, streamResult.Chunks)
+			bootstrapErr = markUpstreamExecutionAttemptFromContext(attemptCtx, bootstrapErr)
+		}
 		if bootstrapErr != nil {
 			abandonAttempt(streamResult)
 			if errCtx := execCtx.Err(); errCtx != nil {
@@ -933,7 +953,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 					activeAuth.Store(auth)
 					attemptCtx = startAttempt(execCtx)
 					startRetry := time.Now()
-					retryStream, retryErr := executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
+					retryStream, retryErr := m.executeStreamWithConcurrencySlot(attemptCtx, executor, auth, provider, execReq, execOpts)
 					syncActiveAuth()
 					retryErr = normalizeSubscriptionTransport(attemptCtx, auth, retryErr)
 					retryErr = markUpstreamExecutionAttemptFromContext(attemptCtx, retryErr)

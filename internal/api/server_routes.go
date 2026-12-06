@@ -95,6 +95,7 @@ func (s *Server) setupRoutes() {
 		v1.POST("/alpha/search", s.codexAlphaSearch)
 		v1.POST("/live", s.codexLiveHandler.Handle)
 		v1.GET("/live/:call_id", s.codexLiveHandler.HandleSideband)
+		v1.GET("/concurrency", s.concurrencyStatus)
 	}
 
 	s.engine.GET("/v1/tunnel", s.handleWebsocketTunnel)
@@ -372,6 +373,16 @@ func homeSelectionAttemptContext(ctx context.Context, selection *auth.HomeDispat
 		return nil, func() {}, errors.New("Home dispatch selection is nil")
 	}
 	return selection.AttemptContext(ctx)
+}
+
+// concurrencyStatus reports queue depth, in-flight calls and the current
+// adaptive limit of every upstream pool.
+func (s *Server) concurrencyStatus(c *gin.Context) {
+	if s == nil || s.handlers == nil || s.handlers.AuthManager == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "auth manager unavailable"})
+		return
+	}
+	c.JSON(http.StatusOK, s.handlers.AuthManager.ConcurrencyStatus())
 }
 
 // codexAlphaSearch forwards the standalone search endpoint used by current
