@@ -1740,6 +1740,16 @@ func (m *Manager) refreshAfterUnauthorizedForRequest(ctx context.Context, auth *
 		return auth, false, errOwnership
 	}
 	failedToken := authAccessTokenForRequest(ctx, auth, clientHeaders...)
+	// A follower hub cannot refresh; another hub just did and revoked this token.
+	// The token is not marked rejected while the replacement is awaited: that would
+	// demote the credential, and calls arriving meanwhile would find none to select.
+	if !alreadyTried && !authHasRefreshCredential(auth) && failedToken != "" && isReplacedOAuthTokenError(execErr) {
+		if replaced := m.waitForReplacedAccessToken(ctx, auth, failedToken, clientHeaders...); replaced != nil {
+			return replaced, true, nil
+		}
+		m.markRejectedAccessToken(auth.ID, failedToken)
+		return auth, false, nil
+	}
 	if failedToken != "" {
 		m.markRejectedAccessToken(auth.ID, failedToken)
 	}
