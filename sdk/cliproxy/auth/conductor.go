@@ -209,6 +209,9 @@ type resultPolicyHolder struct {
 type Manager struct {
 	lazyAntigravityCatalog    func(context.Context, string)
 	inFlightTracker           *inFlightTracker
+	concurrency               *concurrencyController
+	concurrencyServer         atomic.Pointer[concurrencyLeaseServer]
+	concurrencyStreams        sync.Map
 	store                     Store
 	cooldownStore             CooldownStateStore
 	pendingCooldownStateStore CooldownStateStore
@@ -308,6 +311,7 @@ func NewManager(store Store, selector Selector, hook Hook) *Manager {
 	}
 	manager := &Manager{
 		inFlightTracker:       newInFlightTracker(),
+		concurrency:           newConcurrencyController(),
 		store:                 store,
 		authLoadGate:          semaphore.NewWeighted(math.MaxInt64),
 		executors:             make(map[string]ProviderExecutor),
