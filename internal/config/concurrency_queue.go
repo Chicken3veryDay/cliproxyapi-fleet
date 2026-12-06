@@ -58,6 +58,10 @@ type ConcurrencyQueueProviderConfig struct {
 	MaxLimit     int   `yaml:"max-limit,omitempty" json:"max-limit,omitempty"`
 	// PerModel keys pools by credential and model, for upstreams that limit per model.
 	PerModel bool `yaml:"per-model,omitempty" json:"per-model,omitempty"`
+	// SharedPool puts every credential of the provider into one named pool, for
+	// upstreams that limit per user or per IP rather than per credential, and so
+	// that two proxies whose credential IDs differ still share one queue.
+	SharedPool string `yaml:"shared-pool,omitempty" json:"shared-pool,omitempty"`
 }
 
 // ConcurrencyCoordinatorClientConfig points at the proxy that owns shared queues.
@@ -92,6 +96,7 @@ type ConcurrencyPoolSettings struct {
 	MinLimit     int
 	MaxLimit     int
 	PerModel     bool
+	SharedPool   string
 }
 
 // QueueEnabled reports whether the queue is on globally.
@@ -115,6 +120,7 @@ func (c ConcurrencyQueueConfig) PoolSettings(provider string) ConcurrencyPoolSet
 		settings.MinLimit = positiveOr(override.MinLimit, settings.MinLimit)
 		settings.MaxLimit = positiveOr(override.MaxLimit, settings.MaxLimit)
 		settings.PerModel = override.PerModel
+		settings.SharedPool = strings.TrimSpace(override.SharedPool)
 	}
 	if settings.MaxLimit < settings.MinLimit {
 		settings.MaxLimit = settings.MinLimit

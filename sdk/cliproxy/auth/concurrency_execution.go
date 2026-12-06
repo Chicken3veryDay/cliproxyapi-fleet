@@ -22,14 +22,14 @@ const (
 
 // concurrencyPressureMarkers are upstream messages that mean "too many calls
 // in flight right now" rather than a quota or rate window. Found in fleet
-// logs: the Gemini web bridge ("ip_slot_full", "direct IP slot full:
-// concurrent limit reached", "already running its maximum number of
-// concurrent Gemini requests"). Documented elsewhere: Anthropic "Number of
-// concurrent connections has exceeded your rate limit", OpenAI "Too many
-// concurrent requests".
+// logs: the Gemini web bridge ("direct IP slot full: concurrent limit
+// reached", "already running its maximum number of concurrent Gemini
+// requests"). The bridge uses the same "slot full" wording and the
+// ip_slot_full code for its per-minute and per-hour budgets ("slot full: rph
+// limit reached"), so those words alone are not concurrency. Documented
+// elsewhere: Anthropic "Number of concurrent connections has exceeded your
+// rate limit", OpenAI "Too many concurrent requests".
 var concurrencyPressureMarkers = []string{
-	"ip_slot_full",
-	"slot full",
 	"concurrent limit",
 	"concurrency limit",
 	"too many concurrent",
@@ -132,9 +132,12 @@ func (s *concurrencySlot) Release(outcome slotOutcome) {
 	}
 }
 
-func concurrencyPoolKey(provider string, auth *Auth, model string, perModel bool) string {
+func concurrencyPoolKey(provider string, auth *Auth, model string, settings internalconfig.ConcurrencyPoolSettings) string {
 	key := strings.ToLower(strings.TrimSpace(provider)) + "|" + auth.ID
-	if perModel {
+	if settings.SharedPool != "" {
+		key = "shared|" + settings.SharedPool
+	}
+	if settings.PerModel {
 		key += "|" + strings.TrimSpace(model)
 	}
 	return key
@@ -159,7 +162,7 @@ func (m *Manager) acquireConcurrencySlot(ctx context.Context, provider string, a
 	if !settings.Enabled {
 		return nil, nil
 	}
-	key := concurrencyPoolKey(provider, auth, model, settings.PerModel)
+	key := concurrencyPoolKey(provider, auth, model, settings)
 	session := concurrencySessionKey(opts)
 	if remote != nil && cfg.Coordinator.Coordinates(provider) {
 		lease, errRemote := remote.acquire(ctx, key, provider, session)

@@ -490,6 +490,9 @@ func TestIsConcurrencyPressureErrorClassifiesFleetMessages(t *testing.T) {
 		{&concurrencyTestError{status: 429, message: `{"type":"error","error":{"type":"rate_limit_error","message":"Number of concurrent connections has exceeded your rate limit."}}`}, true},
 		{&concurrencyTestError{status: 429, message: "Too many concurrent requests for this model"}, true},
 		{&concurrencyTestError{status: 429, message: "direct IP slot full: concurrent limit reached", retryAfter: &long}, false},
+		{&concurrencyTestError{status: 429, message: `{"error":{"code":"ip_slot_full","message":"direct IP slot full: rph limit reached (configure proxies to scale)"}}`}, false},
+		{&concurrencyTestError{status: 429, message: `{"error":{"code":"ip_slot_full","message":"all proxy slots full: rpm limit reached"}}`}, false},
+		{&concurrencyTestError{status: 429, message: "The proxy's direct outgoing IP is out of its hourly request budget (which keeps Google from blocking the IP), so the request for gemini-4-neon was not sent. Retry in about 10 minutes."}, false},
 		{&concurrencyTestError{status: 429, message: "devin upstream error (resource_exhausted): Reached free model rate limit."}, false},
 		{&concurrencyTestError{status: 429, message: `{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit. Please try again later."}}`}, false},
 		{&concurrencyTestError{status: 429, message: "You have no credits remaining."}, false},
@@ -499,5 +502,30 @@ func TestIsConcurrencyPressureErrorClassifiesFleetMessages(t *testing.T) {
 		if got := isConcurrencyPressureError(tc.err); got != tc.want {
 			t.Errorf("isConcurrencyPressureError(%q) = %v, want %v", tc.err.Error(), got, tc.want)
 		}
+	}
+}
+
+func TestConcurrencyPoolKeySharedPoolJoinsCredentials(t *testing.T) {
+	cfg := internalconfig.ConcurrencyQueueConfig{Providers: map[string]internalconfig.ConcurrencyQueueProviderConfig{
+		"openai-compatible-gemini-web": {SharedPool: "gemini-web-ip"},
+		"devin":                        {SharedPool: "devin-user", PerModel: true},
+	}}
+	desktop := &Auth{ID: "openai-compatibility:gemini-web:aaaa"}
+	rogStrix := &Auth{ID: "openai-compatibility:gemini-web:bbbb"}
+	gemini := cfg.PoolSettings("openai-compatible-gemini-web")
+	if a, b := concurrencyPoolKey("openai-compatible-gemini-web", desktop, "gemini-4-neon", gemini), concurrencyPoolKey("openai-compatible-gemini-web", rogStrix, "gemini-4-neon", gemini); a != b {
+		t.Fatalf("shared pool keys differ: %q vs %q", a, b)
+	}
+	devin := cfg.PoolSettings("devin")
+	orgA, orgB := &Auth{ID: "devin-user-1.json"}, &Auth{ID: "devin-user-1-org-2.json"}
+	if a, b := concurrencyPoolKey("devin", orgA, "swe-2-1", devin), concurrencyPoolKey("devin", orgB, "swe-2-1", devin); a != b {
+		t.Fatalf("one Devin user split into two pools: %q vs %q", a, b)
+	}
+	if a, b := concurrencyPoolKey("devin", orgA, "swe-2-1", devin), concurrencyPoolKey("devin", orgA, "swe-flash2", devin); a == b {
+		t.Fatalf("per-model pools collapsed: %q", a)
+	}
+	plain := cfg.PoolSettings("claude")
+	if a, b := concurrencyPoolKey("claude", orgA, "m", plain), concurrencyPoolKey("claude", orgB, "m", plain); a == b {
+		t.Fatalf("credentials without shared-pool share a pool: %q", a)
 	}
 }
