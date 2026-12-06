@@ -474,6 +474,10 @@ func (s *concurrencyLeaseServer) handleAcquire(w http.ResponseWriter, r *http.Re
 }
 
 func (s *concurrencyLeaseServer) handleRelease(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	var req coordinatorReleaseRequest
 	if errDecode := decodeCoordinatorBody(r, &req); errDecode != nil {
 		http.Error(w, "invalid release request", http.StatusBadRequest)
@@ -492,6 +496,10 @@ func (s *concurrencyLeaseServer) handleRelease(w http.ResponseWriter, r *http.Re
 }
 
 func (s *concurrencyLeaseServer) handleRenew(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	var req coordinatorRenewRequest
 	if errDecode := decodeCoordinatorBody(r, &req); errDecode != nil {
 		http.Error(w, "invalid renew request", http.StatusBadRequest)

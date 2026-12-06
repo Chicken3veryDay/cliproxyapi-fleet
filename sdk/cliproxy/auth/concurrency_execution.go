@@ -216,17 +216,29 @@ func (m *Manager) executeWithConcurrencySlot(ctx context.Context, executor Provi
 	}
 	started := m.concurrency.queue.now()
 	for attempt := 0; ; attempt++ {
-		slot, errSlot := m.acquireConcurrencySlot(ctx, provider, auth, req.Model, opts)
-		if errSlot != nil {
-			return cliproxyexecutor.Response{}, errSlot
+		resp, requeued, errExec := m.executeAttemptInSlot(ctx, executor, auth, provider, req, opts, started, attempt)
+		if !requeued {
+			return resp, errExec
 		}
-		resp, errExec := executor.Execute(ctx, auth, req, opts)
-		if m.concurrencyRequeue(ctx, slot, errExec, started, attempt) {
-			continue
-		}
-		slot.Release(slotOutcomeForError(errExec))
-		return resp, errExec
 	}
+}
+
+// executeAttemptInSlot runs one attempt of executeWithConcurrencySlot. The
+// deferred release frees the slot when the executor panics (Gin recovers the
+// panic and keeps serving, so a leaked slot would wedge the pool); after a
+// normal release it is a no-op because Release takes effect once.
+func (m *Manager) executeAttemptInSlot(ctx context.Context, executor ProviderExecutor, auth *Auth, provider string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, started time.Time, attempt int) (cliproxyexecutor.Response, bool, error) {
+	slot, errSlot := m.acquireConcurrencySlot(ctx, provider, auth, req.Model, opts)
+	if errSlot != nil {
+		return cliproxyexecutor.Response{}, false, errSlot
+	}
+	defer slot.Release(slotOutcomeNeutral)
+	resp, errExec := executor.Execute(ctx, auth, req, opts)
+	if m.concurrencyRequeue(ctx, slot, errExec, started, attempt) {
+		return cliproxyexecutor.Response{}, true, nil
+	}
+	slot.Release(slotOutcomeForError(errExec))
+	return resp, false, errExec
 }
 
 // executeStreamWithConcurrencySlot runs one streaming upstream call inside a
@@ -241,25 +253,42 @@ func (m *Manager) executeStreamWithConcurrencySlot(ctx context.Context, executor
 	}
 	started, attempt := streamRequeueBudget(ctx, m.concurrency.queue.now())
 	for ; ; attempt++ {
-		slot, errSlot := m.acquireConcurrencySlot(ctx, provider, auth, req.Model, opts)
-		if errSlot != nil {
-			return nil, errSlot
-		}
-		result, errStream := executor.ExecuteStream(ctx, auth, req, opts)
-		if slot == nil {
+		result, requeued, errStream := m.executeStreamAttemptInSlot(ctx, executor, auth, provider, req, opts, started, attempt)
+		if !requeued {
 			return result, errStream
 		}
-		if errStream != nil {
-			if m.concurrencyRequeue(ctx, slot, errStream, started, attempt) {
-				discardStreamResult(result)
-				continue
-			}
-			slot.Release(slotOutcomeForError(errStream))
-			return result, errStream
-		}
-		m.holdSlotUntilDone(ctx, result, &streamSlotState{slot: slot, started: started, attempts: attempt})
-		return result, nil
 	}
+}
+
+// executeStreamAttemptInSlot runs one attempt of
+// executeStreamWithConcurrencySlot. Until the slot is handed to the returned
+// stream, the deferred release frees it on every exit, a panic included.
+func (m *Manager) executeStreamAttemptInSlot(ctx context.Context, executor ProviderExecutor, auth *Auth, provider string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, started time.Time, attempt int) (*cliproxyexecutor.StreamResult, bool, error) {
+	slot, errSlot := m.acquireConcurrencySlot(ctx, provider, auth, req.Model, opts)
+	if errSlot != nil {
+		return nil, false, errSlot
+	}
+	handedToStream := false
+	defer func() {
+		if !handedToStream {
+			slot.Release(slotOutcomeNeutral)
+		}
+	}()
+	result, errStream := executor.ExecuteStream(ctx, auth, req, opts)
+	if slot == nil {
+		return result, false, errStream
+	}
+	if errStream != nil {
+		if m.concurrencyRequeue(ctx, slot, errStream, started, attempt) {
+			discardStreamResult(result)
+			return nil, true, nil
+		}
+		slot.Release(slotOutcomeForError(errStream))
+		return result, false, errStream
+	}
+	m.holdSlotUntilDone(ctx, result, &streamSlotState{slot: slot, started: started, attempts: attempt})
+	handedToStream = true
+	return result, false, nil
 }
 
 func discardStreamResult(result *cliproxyexecutor.StreamResult) {

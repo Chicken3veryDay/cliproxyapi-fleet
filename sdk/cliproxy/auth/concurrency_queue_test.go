@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"net/http/httptest"
 	"path/filepath"
 	"runtime"
 	"sync"
@@ -475,6 +476,100 @@ func TestManagerStreamRequeuesConcurrencyRefusalInFirstChunk(t *testing.T) {
 	}
 	if got := streams.Load(); got != 2 {
 		t.Fatalf("upstream streams = %d, want 2", got)
+	}
+}
+
+func recoveredPanic(fn func()) (recovered any) {
+	defer func() { recovered = recover() }()
+	fn()
+	return nil
+}
+
+// Gin recovers handler panics and keeps the process serving, so a slot held
+// across a panicking executor must still be freed or a limit=1 pool wedges.
+func TestManagerConcurrencyReleasesSlotOnExecutorPanic(t *testing.T) {
+	const boom = "executor bug"
+	for _, viaCoordinator := range []bool{false, true} {
+		for _, stream := range []bool{false, true} {
+			name := "execute"
+			if stream {
+				name = "stream"
+			}
+			if viaCoordinator {
+				name += " via coordinator"
+			}
+			t.Run(name, func(t *testing.T) {
+				var calls atomic.Int32
+				executor := &claudeCancellationTestExecutor{}
+				executor.executeFn = func(context.Context, *Auth) (cliproxyexecutor.Response, error) {
+					if calls.Add(1) == 1 {
+						panic(boom)
+					}
+					return cliproxyexecutor.Response{Payload: []byte(`{"ok":true}`)}, nil
+				}
+				executor.streamFn = func(context.Context, *Auth) (*cliproxyexecutor.StreamResult, error) {
+					if calls.Add(1) == 1 {
+						panic(boom)
+					}
+					chunks := make(chan cliproxyexecutor.StreamChunk, 1)
+					chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("ok")}
+					close(chunks)
+					return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
+				}
+				manager, _, model, _ := newConcurrencyTestManager(t, executor, 1)
+				// slots is the manager whose queue enforces the limit.
+				slots := manager
+				if viaCoordinator {
+					slots = NewManager(nil, nil, nil)
+					slots.SetConfig(&internalconfig.Config{ConcurrencyQueue: internalconfig.ConcurrencyQueueConfig{InitialLimit: 1, MaxLimit: 1}})
+					leaseServer := httptest.NewServer(slots.ConcurrencyLeaseHandler([]string{"peer-key"}))
+					t.Cleanup(leaseServer.Close)
+					manager.SetConfig(&internalconfig.Config{ConcurrencyQueue: internalconfig.ConcurrencyQueueConfig{
+						InitialLimit: 1,
+						Coordinator:  internalconfig.ConcurrencyCoordinatorClientConfig{URL: leaseServer.URL, Key: "peer-key", Holder: "peer"},
+					}})
+					t.Cleanup(func() { manager.SetConfig(&internalconfig.Config{}) })
+				}
+
+				call := func() error {
+					if stream {
+						result, errStream := manager.ExecuteStream(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+						if errStream == nil {
+							for range result.Chunks {
+							}
+						}
+						return errStream
+					}
+					_, errExecute := manager.Execute(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+					return errExecute
+				}
+
+				if got := recoveredPanic(func() { _ = call() }); got != boom {
+					t.Fatalf("recovered %v, want the executor panic %q to reach the caller", got, boom)
+				}
+				if viaCoordinator {
+					if held := manager.ConcurrencyStatus().Coordinator.HeldLeases; held != 0 {
+						t.Fatalf("peer still holds %d coordinator lease(s) after the panic", held)
+					}
+				}
+				// Check before the next call: with a leaked slot it would queue forever.
+				waitQueueUntil(t, "slot freed after the panic", func() bool {
+					pools := slots.ConcurrencyStatus().Pools
+					return len(pools) == 1 && pools[0].InFlight == 0
+				})
+
+				if errCall := call(); errCall != nil {
+					t.Fatalf("call after the panic failed: %v", errCall)
+				}
+				if got := calls.Load(); got != 2 {
+					t.Fatalf("upstream calls = %d, want 2", got)
+				}
+				waitQueueUntil(t, "slot freed after the second call", func() bool {
+					pools := slots.ConcurrencyStatus().Pools
+					return len(pools) == 1 && pools[0].InFlight == 0 && pools[0].Queued == 0
+				})
+			})
+		}
 	}
 }
 
