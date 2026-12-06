@@ -2,7 +2,9 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -113,6 +115,23 @@ func deliverReplacedToken(t *testing.T, m *Manager, id, token string) {
 	}
 }
 
+// waitForAuthChangeWatcher returns once a call is subscribed to changes of id,
+// i.e. waiting for its replaced token.
+func waitForAuthChangeWatcher(t *testing.T, m *Manager, id string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		m.mu.RLock()
+		n := len(m.authChangeWatchers[id])
+		m.mu.RUnlock()
+		if n > 0 {
+			return
+		}
+		runtime.Gosched()
+	}
+	t.Errorf("no call started waiting for a replaced token of %s", id)
+}
+
 func setFollowerTokenReplaceWait(t *testing.T, wait time.Duration) {
 	t.Helper()
 	prev := followerTokenReplaceWait
@@ -212,6 +231,43 @@ func TestFollowerRevokedTokenWaitIsBounded(t *testing.T) {
 	}
 	if got := executor.tokens(); len(got) != 1 {
 		t.Fatalf("upstream calls = %v, want one", got)
+	}
+}
+
+// One waiting client going away must not reject the token for everyone: a call
+// arriving afterwards, while the replacement is still in flight, must still
+// select the credential, wait, and succeed.
+func TestFollowerRevokedTokenCanceledWaiterLeavesTheCredentialUsable(t *testing.T) {
+	setFollowerTokenReplaceWait(t, time.Minute)
+	m, executor, auth, model := newFollowerFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	refusals := 0
+	executor.onError = func() {
+		refusals++
+		if refusals == 1 {
+			// Cancel once the first call is waiting for the replacement, not before.
+			go func() {
+				waitForAuthChangeWatcher(t, m, auth.ID)
+				cancel()
+			}()
+			return
+		}
+		go deliverReplacedToken(t, m, auth.ID, "replaced-token")
+	}
+
+	if _, err := m.Execute(ctx, []string{"claude"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled waiter: err = %v, want context.Canceled", err)
+	}
+	resp, err := m.Execute(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+	if err != nil {
+		t.Fatalf("call after a canceled waiter = %v, want success on the replaced token", err)
+	}
+	if got := string(resp.Payload); got != "replaced-token" {
+		t.Fatalf("payload = %q, want replaced-token", got)
+	}
+	updated, _ := m.GetByID(auth.ID)
+	if updated.Unavailable || (updated.ModelStates[model] != nil && updated.ModelStates[model].Unavailable) {
+		t.Fatalf("a canceled waiter cooled the credential: %+v", updated.ModelStates[model])
 	}
 }
 

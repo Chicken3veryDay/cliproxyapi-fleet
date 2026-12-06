@@ -1747,6 +1747,10 @@ func (m *Manager) refreshAfterUnauthorizedForRequest(ctx context.Context, auth *
 		if replaced := m.waitForReplacedAccessToken(ctx, auth, failedToken, clientHeaders...); replaced != nil {
 			return replaced, true, nil
 		}
+		// One client giving up says nothing about the token; other calls keep waiting.
+		if errCtx := ctx.Err(); errCtx != nil {
+			return auth, false, errCtx
+		}
 		m.markRejectedAccessToken(auth.ID, failedToken)
 		return auth, false, nil
 	}
