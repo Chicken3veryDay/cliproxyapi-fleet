@@ -3130,6 +3130,12 @@ func devinQuotaScopedStatusError(err statusErr, auth *cliproxyauth.Auth, now tim
 	}
 	period := helps.DevinUsageQuotaExhaustionPeriod(err.msg)
 	if period == helps.DevinQuotaPeriodNone {
+		// The free-model rate limit names its reset; without it the conductor
+		// falls back to a seconds-long backoff and keeps calling upstream for
+		// the whole window, getting only refusals.
+		if err.retryAfter == nil {
+			err.retryAfter = helps.DevinRateLimitResetAfter(err.msg, now)
+		}
 		return err
 	}
 	err.credentialScoped = true

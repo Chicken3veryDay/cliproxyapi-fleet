@@ -522,3 +522,41 @@ func TestDevinInFlightStreamStartedBeforeHotReloadDoesNotRelockFreeModels(t *tes
 		}
 	}
 }
+
+// The free-model rate limit is model-scoped and names its reset; the reset must
+// reach the conductor as RetryAfter so the hub stops calling upstream until then.
+func TestDevinFreeModelRateLimit_CarriesStatedResetAsRetryAfter(t *testing.T) {
+	const msg = "Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in 7 minutes (at 23:59 UTC)."
+	auth := devinTestAuthWithQuotaResets(time.Now().Add(3*time.Hour), time.Now().Add(6*24*time.Hour))
+
+	check := func(label string, se statusErr) {
+		t.Helper()
+		if se.code != http.StatusTooManyRequests {
+			t.Fatalf("%s: code = %d, want 429", label, se.code)
+		}
+		if se.IsCredentialScoped() {
+			t.Fatalf("%s: free-model limit must stay model-scoped (other Devin models still serve)", label)
+		}
+		if se.RetryAfter() == nil {
+			t.Fatalf("%s: RetryAfter = nil, want the stated reset", label)
+		}
+		if got := *se.RetryAfter(); got < 7*time.Minute || got > 8*time.Minute {
+			t.Fatalf("%s: RetryAfter = %v, want 7m..8m", label, got)
+		}
+	}
+
+	streamErr := devinStreamTrailerError(t, auth, "resource_exhausted", msg)
+	se, ok := streamErr.(statusErr)
+	if !ok {
+		t.Fatalf("stream error type = %T, want statusErr (err=%v)", streamErr, streamErr)
+	}
+	check("trailer", se)
+	check("http", newDevinStatusErrorForAuth(http.StatusTooManyRequests, http.Header{}, []byte(msg), auth))
+
+	hdr := http.Header{}
+	hdr.Set("Retry-After", "30")
+	withHeader := newDevinStatusErrorForAuth(http.StatusTooManyRequests, hdr, []byte(msg), auth)
+	if withHeader.RetryAfter() == nil || *withHeader.RetryAfter() != 30*time.Second {
+		t.Fatalf("explicit Retry-After must win, got %v", withHeader.RetryAfter())
+	}
+}

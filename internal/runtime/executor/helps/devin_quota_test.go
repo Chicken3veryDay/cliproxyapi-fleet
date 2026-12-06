@@ -63,3 +63,44 @@ func TestDevinQuotaRetryAfter(t *testing.T) {
 }
 
 func durationPtr(d time.Duration) *time.Duration { return &d }
+
+func TestDevinRateLimitResetAfter(t *testing.T) {
+	const prefix = "devin upstream error (resource_exhausted): Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. "
+	// 01:01:55 UTC; the matching live refusal said "8 minutes (at 01:11 UTC)" and
+	// requests were served again from about 01:10.
+	now := time.Date(2026, 12, 6, 1, 1, 55, 0, time.UTC)
+
+	cases := []struct {
+		name    string
+		message string
+		want    *time.Duration
+	}{
+		{name: "minutes rounded up within the absolute hint", message: prefix + "Your limit will reset in 8 minutes (at 01:11 UTC).", want: durationPtr(9 * time.Minute)},
+		{name: "absolute inside the unit shortens the wait", message: prefix + "Your limit will reset in 8 minutes (at 01:10 UTC).", want: durationPtr(8*time.Minute + 5*time.Second)},
+		{name: "singular minute", message: prefix + "Your limit will reset in 1 minute (at 01:04 UTC).", want: durationPtr(2 * time.Minute)},
+		{name: "seconds are exact", message: prefix + "Your limit will reset in 31 seconds (at 01:03 UTC).", want: durationPtr(31 * time.Second)},
+		{name: "singular second", message: prefix + "Your limit will reset in 1 second (at 01:03 UTC). (trace ID: 1b2a3)", want: durationPtr(time.Second)},
+		{name: "dated absolute hint", message: prefix + "Your limit will reset in 9 minutes (at Dec 6 01:12 UTC).", want: durationPtr(10 * time.Minute)},
+		{name: "absolute only", message: prefix + "(at 01:31 UTC)", want: durationPtr(29*time.Minute + 5*time.Second)},
+		{name: "absolute past midnight", message: "Your limit will reset in 3 minutes (at 00:01 UTC).", want: durationPtr(4 * time.Minute)},
+		{name: "no hint", message: "Rate limit exceeded. Please slow down.", want: nil},
+		{name: "empty", message: "", want: nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := DevinRateLimitResetAfter(tc.message, now)
+			if tc.want == nil && got != nil {
+				t.Fatalf("DevinRateLimitResetAfter(%q) = %v, want nil", tc.message, *got)
+			}
+			if tc.want != nil && (got == nil || *got != *tc.want) {
+				t.Fatalf("DevinRateLimitResetAfter(%q) = %v, want %v", tc.message, got, *tc.want)
+			}
+		})
+	}
+
+	late := time.Date(2026, 12, 5, 23, 59, 30, 0, time.UTC)
+	got := DevinRateLimitResetAfter("Your limit will reset in 1 minute (at 00:01 UTC).", late)
+	if got == nil || *got != 90*time.Second {
+		t.Fatalf("absolute hint across midnight = %v, want 1m30s", got)
+	}
+}
