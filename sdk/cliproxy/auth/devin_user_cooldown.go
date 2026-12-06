@@ -108,7 +108,9 @@ func (m *Manager) propagateDevinUserFreeLimitCooldown(ctx context.Context, resul
 			registry.GetGlobalRegistry().ApplyClientModelProjections(id, regEpoch, snapshot.Generation, projections)
 		}
 	}
-	if cooled && m.cooldownStore != nil {
+	if cooled {
+		// persistCooldownStates reads the store under m.mu (a config reload
+		// may swap it) and does nothing when there is none.
 		m.persistCooldownStates(context.Background())
 	}
 }

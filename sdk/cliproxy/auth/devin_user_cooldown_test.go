@@ -3,6 +3,8 @@ package auth
 import (
 	"context"
 	"net/http"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -161,6 +163,179 @@ func TestDevinFreeModelRateLimitCoolsEverySWEModelOfTheUser(t *testing.T) {
 	// Another Devin user has its own window.
 	if _, err := m.Execute(ctx, []string{"devin"}, cliproxyexecutor.Request{Model: "devin/swe-2-lightning"}, cliproxyexecutor.Options{}); err != nil {
 		t.Fatalf("another Devin user must still serve: %v", err)
+	}
+}
+
+var devinFreeLimitTestModels = []*registry.ModelInfo{{ID: "devin/swe-2-1"}, {ID: "devin/swe-2-flash"}, {ID: "devin/claude-opus-5-5"}}
+
+func newDevinFreeLimitTestManager(t *testing.T) *Manager {
+	t.Helper()
+	prev := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(prev) })
+	m := NewManager(nil, nil, nil)
+	m.RegisterExecutor(&devinFreeLimitExecutor{})
+	return m
+}
+
+func registerDevinTestLogin(t *testing.T, m *Manager, id, userID string, states map[string]*ModelState) {
+	t.Helper()
+	auth := &Auth{ID: id, Provider: "devin", Status: StatusActive, ModelStates: states}
+	if userID != "" {
+		auth.Attributes = map[string]string{"user_id": userID}
+	}
+	if _, err := m.Register(context.Background(), auth); err != nil {
+		t.Fatalf("register %s: %v", id, err)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(id, "devin", devinFreeLimitTestModels)
+	t.Cleanup(func() { reg.UnregisterClient(id) })
+}
+
+func markDevinFreeLimitRefusal(m *Manager, authID string) {
+	retryAfter := 37 * time.Minute
+	m.MarkResult(context.Background(), Result{
+		AuthID:     authID,
+		Provider:   "devin",
+		Model:      "devin/swe-2-1",
+		RetryAfter: &retryAfter,
+		Error:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: devinFreeLimitTestMessage},
+	})
+}
+
+func devinModelCooledUntil(t *testing.T, m *Manager, authID, model string) time.Time {
+	t.Helper()
+	stored, ok := m.GetByID(authID)
+	if !ok {
+		t.Fatalf("auth %s missing", authID)
+	}
+	state := stored.ModelStates[model]
+	if state == nil || !state.Unavailable {
+		return time.Time{}
+	}
+	return state.NextRetryAfter
+}
+
+// Config reload swaps the cooldown store while refusals propagate; the
+// propagation must read the store under the manager lock (run with -race).
+// Refusals on both logins of a user also arrive at once, which must neither
+// deadlock nor leave a login uncooled.
+func TestDevinFreeLimitPropagationRacesStoreSwap(t *testing.T) {
+	m := newDevinFreeLimitTestManager(t)
+	base := uuid.NewString()
+	const users = 16
+	var logins []string
+	for u := 0; u < users; u++ {
+		userID := base + "-user-" + strconv.Itoa(u)
+		for _, org := range []string{"org-a", "org-b"} {
+			id := userID + "-" + org
+			registerDevinTestLogin(t, m, id, userID, nil)
+			logins = append(logins, id)
+		}
+	}
+
+	stop := make(chan struct{})
+	swapperDone := make(chan struct{})
+	go func() {
+		defer close(swapperDone)
+		stores := []CooldownStateStore{&recordingCooldownStateStore{}, &recordingCooldownStateStore{}}
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			m.SwapCooldownStateStore(context.Background(), stores[i%2], false)
+			runtime.Gosched()
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for _, id := range logins {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			markDevinFreeLimitRefusal(m, id)
+		}()
+	}
+	wg.Wait()
+	close(stop)
+	<-swapperDone
+
+	cooledUntil := time.Now().Add(36 * time.Minute)
+	for _, id := range logins {
+		for _, model := range []string{"devin/swe-2-1", "devin/swe-2-flash"} {
+			if got := devinModelCooledUntil(t, m, id, model); got.Before(cooledUntil) {
+				t.Fatalf("%s %s cooled until %v, want the stated reset (~37m)", id, model, got)
+			}
+		}
+	}
+}
+
+func TestDevinFreeLimitPropagationPersistsSiblingLogins(t *testing.T) {
+	m := newDevinFreeLimitTestManager(t)
+	store := &recordingCooldownStateStore{}
+	m.SetCooldownStateStore(store)
+	base := uuid.NewString()
+	var logins []string
+	for _, org := range []string{"org-a", "org-b", "org-c"} {
+		id := base + "-" + org
+		registerDevinTestLogin(t, m, id, base+"-user", nil)
+		logins = append(logins, id)
+	}
+
+	markDevinFreeLimitRefusal(m, logins[0])
+
+	persisted := map[string]bool{}
+	for _, record := range store.savedRecords() {
+		if record.Model == "devin/swe-2-flash" && record.NextRetryAfter.After(time.Now().Add(36*time.Minute)) {
+			persisted[record.AuthID] = true
+		}
+	}
+	for _, id := range logins {
+		if !persisted[id] {
+			t.Fatalf("swe-2-flash cooldown of %s not persisted; saved records: %+v", id, store.savedRecords())
+		}
+	}
+}
+
+func TestDevinFreeLimitPropagationLeavesLoginsWithoutUserIDApart(t *testing.T) {
+	m := newDevinFreeLimitTestManager(t)
+	base := uuid.NewString()
+	source, other := base+"-no-user-a", base+"-no-user-b"
+	registerDevinTestLogin(t, m, source, "", nil)
+	registerDevinTestLogin(t, m, other, "", nil)
+
+	markDevinFreeLimitRefusal(m, source)
+
+	if got := devinModelCooledUntil(t, m, source, "devin/swe-2-flash"); got.Before(time.Now().Add(36 * time.Minute)) {
+		t.Fatalf("source login's other SWE model cooled until %v, want ~37m", got)
+	}
+	for _, model := range []string{"devin/swe-2-1", "devin/swe-2-flash"} {
+		if got := devinModelCooledUntil(t, m, other, model); !got.IsZero() {
+			t.Fatalf("login without a user_id cooled %s until %v by another login's refusal", model, got)
+		}
+	}
+}
+
+func TestDevinFreeLimitPropagationKeepsLongerCooldown(t *testing.T) {
+	m := newDevinFreeLimitTestManager(t)
+	base := uuid.NewString()
+	userID := base + "-user"
+	source, sibling := base+"-org-a", base+"-org-b"
+	longer := time.Now().Add(3 * time.Hour)
+	registerDevinTestLogin(t, m, source, userID, nil)
+	registerDevinTestLogin(t, m, sibling, userID, map[string]*ModelState{
+		"devin/swe-2-flash": {Status: StatusError, Unavailable: true, NextRetryAfter: longer},
+	})
+
+	markDevinFreeLimitRefusal(m, source)
+
+	if got := devinModelCooledUntil(t, m, sibling, "devin/swe-2-flash"); !got.Equal(longer) {
+		t.Fatalf("sibling's longer swe-2-flash cooldown changed to %v, want %v", got, longer)
+	}
+	if got := devinModelCooledUntil(t, m, sibling, "devin/swe-2-1"); got.Before(time.Now().Add(36*time.Minute)) || got.After(longer) {
+		t.Fatalf("sibling swe-2-1 cooled until %v, want the stated reset (~37m)", got)
 	}
 }
 
