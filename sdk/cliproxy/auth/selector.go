@@ -1430,6 +1430,7 @@ func availabilityBlock(unavailable, quotaExceeded bool, nextRetryAfter, nextReco
 type SessionAffinitySelector struct {
 	fallback            Selector
 	cache               *SessionCache
+	persist             *sessionAffinityPersistence
 	matcher             *cliproxysession.MerklePrefixMatcher
 	subagentAffinity    bool
 	rebindOnQuotaOnly   bool
@@ -1720,6 +1721,7 @@ func NewSessionAffinitySelectorWithConfig(cfg SessionAffinityConfig) *SessionAff
 	selector := &SessionAffinitySelector{
 		fallback:          cfg.Fallback,
 		cache:             cache,
+		persist:           newSessionAffinityPersistence(cfg.TTL),
 		matcher:           cliproxysession.NewMerklePrefixMatcher(cfg.TTL),
 		subagentAffinity:  subagentAffinity,
 		rebindOnQuotaOnly: rebindMode == SessionAffinityRebindOnQuota,
@@ -2014,6 +2016,19 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 					cachedCrossAccount = s.ownSessionCrossAccountHistory(canonicalID, aliasIDs, cachedAuthID, provider, availabilityCandidates, agProviders, callerScope)
 				}
 				break
+			}
+		}
+	}
+	if !cacheHit && !isFork {
+		// A restart empties the in-memory cache; the stored binding keeps the session on
+		// the credential that holds its prompt cache. Only credentials still configured count.
+		if storedAuthID, okStored := s.persist.Lookup(ctx, cacheKey); okStored {
+			for _, candidate := range auths {
+				if candidate != nil && candidate.ID == storedAuthID {
+					cachedAuthID, cachedProvider, cachedCrossAccount, cacheHit = storedAuthID, "", false, true
+					entry.Infof("session-affinity: restored persisted binding | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), storedAuthID, provider, model)
+					break
+				}
 			}
 		}
 	}
@@ -3518,6 +3533,9 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 	}
 	if res.Success {
 		servedByBound := s.cache.Touch(cacheKey, res.AuthID)
+		if servedByBound && primaryID != "" && !isFork {
+			s.persist.Remember(cacheKey, res.AuthID)
+		}
 		for idx, aliasKey := range aliasKeys {
 			touched := s.cache.Touch(aliasKey, res.AuthID)
 			if touched && idx < len(aliasIDs) {
@@ -3561,7 +3579,9 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 	if explicitID != "" && canonicalSchedulingProvider(res.Provider) == "antigravity" && isCrossAccountFailoverMetadata(res.Options.Metadata) {
 		return
 	}
-	s.cache.CompareAndDelete(cacheKey, res.AuthID)
+	if s.cache.CompareAndDelete(cacheKey, res.AuthID) {
+		s.persist.Forget(cacheKey)
+	}
 	for _, aliasKey := range aliasKeys {
 		s.cache.CompareAndDelete(aliasKey, res.AuthID)
 	}
