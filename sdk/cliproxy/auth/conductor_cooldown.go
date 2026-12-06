@@ -2696,6 +2696,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	if authSnapshot != nil && len(projections) > 0 {
 		reg.ApplyClientModelProjections(result.AuthID, regEpoch, authSnapshot.Generation, projections)
 	}
+	m.propagateDevinUserFreeLimitCooldown(ctx, result, authSnapshot, modelKey, now)
 
 	m.hook.OnResult(ctx, result)
 	m.publishErrorEvent(result, authSnapshot)
