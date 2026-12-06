@@ -197,7 +197,7 @@ func (m *Manager) concurrencyRequeue(ctx context.Context, slot *concurrencySlot,
 			delay = min(*hint, concurrencyRequeueHintMax)
 		}
 	}
-	log.WithFields(log.Fields{"pool": slot.pool, "attempt": attempt + 1, "delay": delay}).Info("concurrency queue: upstream at capacity, request re-queued")
+	log.Infof("concurrency queue: upstream at capacity, request re-queued pool=%s attempt=%d delay=%s", slot.pool, attempt+1, delay)
 	if ctx == nil {
 		ctx = context.Background()
 	}

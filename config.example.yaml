@@ -289,6 +289,55 @@ routing:
     # Set to 0 to keep the legacy 60-second cooldown; set to -1 to disable transient error cooldowns.
     transient-error-cooldown-seconds: 0
 
+# Adaptive concurrency queue (on by default; every key below is optional).
+# Each upstream pool (one credential, or one credential and model with per-model)
+# keeps at most `limit` calls in flight. Extra calls wait in a queue that is fair
+# across client sessions (round-robin) and FIFO within a session; a client that
+# disconnects while queued leaves the queue at once, and a stream holds its slot
+# until it ends.
+# The limit adapts: an upstream concurrency refusal ("ip_slot_full", "slot full",
+# "concurrent limit", "maximum number of concurrent", "too many concurrent",
+# "concurrent connections has exceeded") lowers it below the in-flight count that
+# was refused, and the refused call is re-queued and retried inside the proxy, so
+# the client never sees it. After a full window of successes under load (as many
+# as the current limit) the limit probes up by one, but not within probe-backoff
+# of the last decrease (doubling on each failed probe, up to max-probe-backoff).
+# Refusals that state a wait of 5 minutes or more are rate-limit windows, not
+# concurrency, and still fail fast. Learned limits survive restarts in state-file.
+# Status: GET /v1/concurrency (client API key) lists limit, in_flight and queued
+# per pool; limit changes are logged as "concurrency queue: limit changed".
+# concurrency-queue:
+#   enabled: true
+#   initial-limit: 16        # starting limit of a pool with no learned value
+#   min-limit: 1
+#   max-limit: 64
+#   probe-backoff: 30s
+#   max-probe-backoff: 10m
+#   max-requeue-wait: 5m     # after this, a concurrency refusal reaches the client
+#   state-file: ""           # default: concurrency-limits.json next to this config
+#   providers:               # per-provider overrides (provider name as in logs)
+#     devin:
+#       per-model: true      # the upstream limits per model, not per credential
+#     openai-compatible-gemini-web:
+#       initial-limit: 2
+#       max-limit: 8
+#     claude:
+#       enabled: false
+#   # Two proxies that share accounts: one serves its queue to the other.
+#   # On the coordinator (the proxy that owns the shared queues):
+#   serve:
+#     listen: "100.87.52.58:20129"   # dedicated listener, lease endpoints only
+#     keys: ["<shared peer key>"]
+#     lease-ttl: 60s                 # a peer's slot is freed if not renewed
+#   # On the peer: take every slot from the coordinator; when it cannot be
+#   # reached, use the local queue at once and retry the coordinator after 15s.
+#   coordinator:
+#     url: "http://100.87.52.58:20129"
+#     key: "<shared peer key>"
+#     holder: "rog-strix"            # default: hostname
+#     providers: []                  # empty: every provider
+#     connect-timeout: 2s
+
 # Shared request/response behavior.
 requests:
   # Proxy URL. Supports socks5/http/https protocols. Example: socks5://user:pass@192.168.1.1:1080/

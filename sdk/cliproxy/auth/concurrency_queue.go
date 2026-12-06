@@ -288,15 +288,8 @@ func (q *concurrencyQueue) release(pool *concurrencyPool, outcome slotOutcome) {
 	}
 	q.mu.Unlock()
 	if changed {
-		log.WithFields(log.Fields{
-			"pool":      key,
-			"provider":  provider,
-			"old_limit": oldLimit,
-			"new_limit": newLimit,
-			"in_flight": inFlightBefore,
-			"queued":    queued,
-			"reason":    outcome.String(),
-		}).Info("concurrency queue: limit changed")
+		log.WithField("provider", provider).Infof("concurrency queue: limit changed %d -> %d pool=%s reason=%s in_flight=%d queued=%d",
+			oldLimit, newLimit, key, outcome, inFlightBefore, queued)
 		q.persistAsync()
 	}
 }
