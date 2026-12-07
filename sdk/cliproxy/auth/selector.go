@@ -20,6 +20,7 @@ import (
 	"github.com/MoeForge/moego/regexp"
 	log "github.com/sirupsen/logrus"
 
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialweight"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -1437,10 +1438,16 @@ type SessionAffinitySelector struct {
 	rebindOnNever       bool
 	rebindOnNeverModels atomic.Pointer[map[string]struct{}]
 	ttl                 time.Duration
-	// handedOff marks a selector whose bindings a replacement adopted; Stop must
-	// then leave the shared cache and matcher running.
-	handedOff atomic.Bool
+	lifecycle           atomic.Int32
 }
+
+const (
+	selectorActive int32 = iota
+	// selectorHandedOff: a replacement adopted the bindings, so Stop leaves the
+	// shared cache and matcher running.
+	selectorHandedOff
+	selectorStopped
+)
 
 const (
 	// SessionAffinityRebindOnAny rebinds the session on any credential-attributed failure (default).
@@ -1655,8 +1662,51 @@ func isStateBlockedByQuotaOrAuth(unavailable bool, quota QuotaState, nextRetryAf
 	return nextRetryAfter.IsZero() && quota.NextRecoverAt.IsZero()
 }
 
+// boundAuthOnlyTransientlyOut reports whether a bound credential that this request
+// cannot use should keep its sessions. Under rebind-on quota or never, anything
+// short of a quota or auth block keeps them. Under rebind-on any, only a credential
+// with no block at all does: it is out for this request alone, as after a network
+// or DNS failure, which cools nothing, and its prompt cache is still warm.
+func (s *SessionAffinitySelector) boundAuthOnlyTransientlyOut(ctx context.Context, auth *Auth, routeModel, checkModel string, opts cliproxyexecutor.Options, cfg *internalconfig.Config, now time.Time) bool {
+	if s.rebindOnQuotaOnly || s.rebindNeverForModel(routeModel) {
+		return !isAuthBlockedByQuotaOrAuthForAntigravityRequest(ctx, auth, routeModel, checkModel, opts, cfg, now, opts.Headers)
+	}
+	blocked, _, _ := isAuthBlockedForModelForRequest(ctx, auth, checkModel, now, opts.Headers)
+	return !blocked
+}
+
+// paidKeySupersededBySubscription reports whether authID is a paid fallback key
+// whose provider has a usable subscription again. Such a key is left out of
+// selection on purpose, and its sessions belong on the subscription.
+func paidKeySupersededBySubscription(ctx context.Context, candidates []*Auth, authID, model string, now time.Time, headers http.Header) bool {
+	var bound *Auth
+	for _, candidate := range candidates {
+		if candidate != nil && candidate.ID == authID {
+			bound = candidate
+			break
+		}
+	}
+	if !isPaidKey(bound) {
+		return false
+	}
+	usable := make([]*Auth, 0, len(candidates))
+	for _, candidate := range candidates {
+		if candidate == nil || candidate.ID == authID {
+			continue
+		}
+		if blocked, _, _ := isAuthBlockedForModelForRequest(ctx, candidate, model, now, headers); !blocked {
+			usable = append(usable, candidate)
+		}
+	}
+	_, ok := subscribedProviders(usable)[executorKeyFromAuth(bound)]
+	return ok
+}
+
 func (s *SessionAffinitySelector) shouldPreserveBindingWhenUnavailable(ctx context.Context, candidates []*Auth, model string, opts cliproxyexecutor.Options, authID string, now time.Time) bool {
-	if s == nil || (!s.rebindOnQuotaOnly && !s.rebindNeverForModel(model)) || authID == "" {
+	if s == nil || authID == "" {
+		return false
+	}
+	if paidKeySupersededBySubscription(ctx, candidates, authID, model, now, opts.Headers) {
 		return false
 	}
 	if ctx != nil {
@@ -1668,7 +1718,7 @@ func (s *SessionAffinitySelector) shouldPreserveBindingWhenUnavailable(ctx conte
 	}
 	for _, candidate := range candidates {
 		if candidate != nil && candidate.ID == authID {
-			return !isAuthBlockedByQuotaOrAuthForAntigravityRequest(ctx, candidate, model, model, opts, nil, now, opts.Headers)
+			return s.boundAuthOnlyTransientlyOut(ctx, candidate, model, model, opts, nil, now)
 		}
 	}
 	return false
@@ -1746,7 +1796,10 @@ func (s *SessionAffinitySelector) AdoptBindings(previous *SessionAffinitySelecto
 	if s == nil || previous == nil || s == previous || s.ttl != previous.ttl || previous.cache == nil {
 		return false
 	}
-	if !previous.handedOff.CompareAndSwap(false, true) {
+	// Claiming previous makes handoff and Stop mutually exclusive: a stopped
+	// selector's cache has no cleanup loop left to adopt, and a handed-off one's
+	// Stop must not stop the state its replacement now serves from.
+	if !previous.lifecycle.CompareAndSwap(selectorActive, selectorHandedOff) {
 		return false
 	}
 	if s.cache != nil && s.cache != previous.cache {
@@ -3181,7 +3234,7 @@ func truncateSessionID(id string) string {
 
 // Stop releases resources held by the selector.
 func (s *SessionAffinitySelector) Stop() {
-	if s == nil || s.handedOff.Load() {
+	if s == nil || !s.lifecycle.CompareAndSwap(selectorActive, selectorStopped) {
 		return
 	}
 	if s.cache != nil {

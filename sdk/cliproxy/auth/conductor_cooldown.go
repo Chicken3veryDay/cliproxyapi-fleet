@@ -224,12 +224,6 @@ func (m *Manager) ApplyConfigWithCooldownStateStore(ctx context.Context, cfg *in
 	if oldStore != nil && !m.persistCooldownStatesToLocked(ctx, oldStore) {
 		return false
 	}
-	// A store that saving was just turned on for has nothing yet; until the next
-	// cooldown change, a restart would forget every credential known to be limited.
-	// A failed write is logged and leaves the store usable for later changes.
-	if oldStore == nil && store != nil {
-		m.persistCooldownStatesToLocked(ctx, store)
-	}
 	if errContext := ctx.Err(); errContext != nil {
 		return false
 	}
@@ -481,6 +475,10 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 		return errLoad
 	}
 	if len(records) == 0 {
+		// Saving may have just been turned on by a reload while credentials are
+		// already cooling; until the next cooldown change the store would be empty
+		// and a restart would re-probe every limited credential.
+		m.persistCooldownStates(context.Background())
 		return nil
 	}
 

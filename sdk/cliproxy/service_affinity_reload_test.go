@@ -17,15 +17,24 @@ import (
 func TestServiceRoutingReloadKeepsSessionBindings(t *testing.T) {
 	manager := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
 	service := &Service{cfg: &config.Config{}, coreManager: manager}
+	t.Cleanup(func() {
+		if stopper, ok := manager.Selector().(interface{ Stop() }); ok {
+			stopper.Stop()
+		}
+	})
+	sequence := uint64(0)
 	apply := func(rebindOn string) {
 		t.Helper()
-		commit := service.commitConfigUpdate(&config.Config{Routing: internalconfig.RoutingConfig{
+		sequence++
+		// Built directly: commitConfigUpdate would also replace the process-wide
+		// model catalog that other tests in this package read.
+		commit := configCommit{sequence: sequence, cfg: &config.Config{Routing: internalconfig.RoutingConfig{
 			Strategy:                "fill-first",
 			SessionAffinity:         true,
 			SessionAffinityTTL:      "1h",
 			SessionAffinityRebindOn: rebindOn,
-		}})
-		if !service.applyConfigRuntime(context.Background(), commit, false) {
+		}}}
+		if !service.applyManagerConfig(context.Background(), commit) {
 			t.Fatalf("config apply (rebind-on %q) failed", rebindOn)
 		}
 	}

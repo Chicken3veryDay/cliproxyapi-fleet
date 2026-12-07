@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -74,8 +75,47 @@ func TestSessionAffinityAdoptBindingsRequiresSameTTL(t *testing.T) {
 	if replacement.AdoptBindings(previous) {
 		t.Fatal("AdoptBindings() = true across different TTLs")
 	}
-	if previous.handedOff.Load() {
+	if previous.lifecycle.Load() != selectorActive {
 		t.Fatal("a refused adoption must leave the previous selector owning its state")
+	}
+}
+
+// A selector that was already stopped has a cache with no cleanup loop; adopting
+// it would leave expired bindings in memory for good.
+func TestSessionAffinityAdoptBindingsRefusesStoppedSelector(t *testing.T) {
+	previous := newMemoryOnlyAffinitySelector(lastAuthSelector{}, time.Hour, SessionAffinityRebindOnAny)
+	previous.Stop()
+	replacement := newMemoryOnlyAffinitySelector(&FillFirstSelector{}, time.Hour, SessionAffinityRebindOnAny)
+	defer replacement.Stop()
+	if replacement.AdoptBindings(previous) {
+		t.Fatal("AdoptBindings() adopted a stopped selector's cache")
+	}
+	if replacement.cache == previous.cache {
+		t.Fatal("replacement serves from the stopped cache")
+	}
+}
+
+// Stop racing a handoff must never stop the state the replacement adopted.
+func TestSessionAffinityStopRacingAdoptBindings(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		previous := newMemoryOnlyAffinitySelector(lastAuthSelector{}, time.Hour, SessionAffinityRebindOnAny)
+		replacement := newMemoryOnlyAffinitySelector(&FillFirstSelector{}, time.Hour, SessionAffinityRebindOnAny)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		var adopted bool
+		go func() { defer wg.Done(); <-start; adopted = replacement.AdoptBindings(previous) }()
+		go func() { defer wg.Done(); <-start; previous.Stop() }()
+		close(start)
+		wg.Wait()
+		if adopted {
+			select {
+			case <-replacement.cache.stopCh:
+				t.Fatalf("iteration %d: the adopted cache was stopped by the old selector", i)
+			default:
+			}
+		}
+		replacement.Stop()
 	}
 }
 
