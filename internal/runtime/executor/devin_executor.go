@@ -256,6 +256,12 @@ func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		reporter.SetUpstreamModel(chatModelUID)
 	}
 
+	ticket, errGate := helps.AcquireDevinFreeSlot(ctx, auth, chatModelUID)
+	if errGate != nil {
+		return resp, errGate
+	}
+	defer func() { ticket.Finish(err) }()
+
 	authID, authLabel, authType, authValue := devinAuthLogFields(auth)
 	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
 		URL:       httpReq.URL.String(),
@@ -275,6 +281,7 @@ func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
 		return resp, errDo
 	}
+	httpResp.Body = ticket.WatchBody(httpResp.Body)
 	defer func() {
 		if errClose := httpResp.Body.Close(); errClose != nil {
 			log.Errorf("devin executor: close response body error: %v", errClose)
@@ -384,6 +391,18 @@ func (e *DevinExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		reporter.SetUpstreamModel(chatModelUID)
 	}
 
+	ticket, errGate := helps.AcquireDevinFreeSlot(ctx, auth, chatModelUID)
+	if errGate != nil {
+		return nil, errGate
+	}
+	// Once the stream goroutine starts it reports the outcome itself.
+	streamOwnsTicket := false
+	defer func() {
+		if !streamOwnsTicket {
+			ticket.Finish(err)
+		}
+	}()
+
 	authID, authLabel, authType, authValue := devinAuthLogFields(auth)
 	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
 		URL:       httpReq.URL.String(),
@@ -403,6 +422,7 @@ func (e *DevinExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
 		return nil, errDo
 	}
+	httpResp.Body = ticket.WatchBody(httpResp.Body)
 	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 		errData, errRead := io.ReadAll(io.LimitReader(httpResp.Body, 1<<20))
@@ -417,7 +437,8 @@ func (e *DevinExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	out := make(chan cliproxyexecutor.StreamChunk)
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 
-	streamCtx, cancelStream := context.WithCancel(ctx)
+	streamCtx, cancelStream := context.WithCancel(helps.WithDevinFreeTicket(ctx, ticket))
+	streamOwnsTicket = true
 
 	go func() {
 		<-streamCtx.Done()
@@ -426,6 +447,7 @@ func (e *DevinExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 
 	go func() {
 		defer close(out)
+		defer ticket.Finish(nil)
 		defer cancelStream()
 		defer func() {
 			if errClose := httpResp.Body.Close(); errClose != nil {
@@ -1098,6 +1120,7 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 					}
 				}
 				trailerErr := e.applyDevinQuotaScope(devinTrailerStatusError(code, errTrailer.Error(), auth))
+				helps.DevinFreeTicketFrom(ctx).Finish(trailerErr)
 				publishDevinUsageFailure(ctx, reporter, finalUsage, trailerErr)
 				log.Warnf("devin executor: trailer error (%d): %v", code, errTrailer)
 				helps.RecordAPIResponseError(ctx, e.cfg, trailerErr)
