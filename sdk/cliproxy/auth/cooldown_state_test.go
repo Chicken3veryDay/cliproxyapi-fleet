@@ -697,3 +697,29 @@ func TestManagerResultSaveWaitsForCooldownStoreTransition(t *testing.T) {
 		t.Fatalf("new store save count = %d, want 1", got)
 	}
 }
+
+// Turning cooldown saving on by config reload must write the cooldowns the hub
+// already knows, or a restart before the next failure forgets every 429 and
+// re-probes limited credentials.
+func TestManagerApplyConfigWritesKnownCooldownsToNewStore(t *testing.T) {
+	manager := NewManager(nil, nil, nil)
+	auth := &Auth{ID: "claude-limited", Provider: "claude", Status: StatusActive, Metadata: map[string]any{"access_token": "token-1"}}
+	if _, errRegister := manager.Register(WithSkipPersist(context.Background()), auth); errRegister != nil {
+		t.Fatalf("Register() returned error: %v", errRegister)
+	}
+	manager.MarkResult(context.Background(), Result{
+		AuthID:   auth.ID,
+		Provider: "claude",
+		Model:    "claude-opus-5-5",
+		Success:  false,
+		Error:    &Error{Message: "invalidated token", HTTPStatus: 401},
+	})
+
+	store := &recordingCooldownStateStore{}
+	if !manager.ApplyConfigWithCooldownStateStore(context.Background(), &internalconfig.Config{}, store) {
+		t.Fatal("ApplyConfigWithCooldownStateStore() = false")
+	}
+	if len(store.savedRecords()) == 0 {
+		t.Fatal("the newly enabled cooldown store did not receive the known cooldown")
+	}
+}

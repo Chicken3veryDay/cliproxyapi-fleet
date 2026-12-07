@@ -1436,6 +1436,10 @@ type SessionAffinitySelector struct {
 	rebindOnQuotaOnly   bool
 	rebindOnNever       bool
 	rebindOnNeverModels atomic.Pointer[map[string]struct{}]
+	ttl                 time.Duration
+	// handedOff marks a selector whose bindings a replacement adopted; Stop must
+	// then leave the shared cache and matcher running.
+	handedOff atomic.Bool
 }
 
 const (
@@ -1726,10 +1730,37 @@ func NewSessionAffinitySelectorWithConfig(cfg SessionAffinityConfig) *SessionAff
 		subagentAffinity:  subagentAffinity,
 		rebindOnQuotaOnly: rebindMode == SessionAffinityRebindOnQuota,
 		rebindOnNever:     rebindMode == SessionAffinityRebindOnNever,
+		ttl:               cfg.TTL,
 	}
 	cache.protectModel = selector.isPerModelRebindNever
 	selector.SetRebindOnModels(cfg.RebindOnModels)
 	return selector
+}
+
+// AdoptBindings moves previous's session bindings, LCP prefixes and binding
+// persistence into s, so a routing config reload does not send live sessions to
+// another credential with a cold prompt cache. Bindings carry their expiry, so
+// they are adopted only when both selectors use the same TTL. Call it before
+// installing s; previous's Stop then leaves the adopted state alone.
+func (s *SessionAffinitySelector) AdoptBindings(previous *SessionAffinitySelector) bool {
+	if s == nil || previous == nil || s == previous || s.ttl != previous.ttl || previous.cache == nil {
+		return false
+	}
+	if !previous.handedOff.CompareAndSwap(false, true) {
+		return false
+	}
+	if s.cache != nil && s.cache != previous.cache {
+		s.cache.Stop()
+	}
+	s.cache = previous.cache
+	s.cache.setProtectModel(s.isPerModelRebindNever)
+	if previous.matcher != nil {
+		s.matcher = previous.matcher
+	}
+	if previous.persist != nil {
+		s.persist = previous.persist
+	}
+	return true
 }
 
 // Trees returns a backward-compatible in-memory session tree store.
@@ -3150,7 +3181,7 @@ func truncateSessionID(id string) string {
 
 // Stop releases resources held by the selector.
 func (s *SessionAffinitySelector) Stop() {
-	if s == nil {
+	if s == nil || s.handedOff.Load() {
 		return
 	}
 	if s.cache != nil {

@@ -60,7 +60,9 @@ func (p *sessionAffinityPersistence) kv() kvstore.KVClient {
 
 // Remember records a binding that just served a successful request. Rewrites of
 // an unchanged binding are throttled to one per quarter TTL, which keeps the
-// stored expiry sliding with the in-memory one without a write per request.
+// stored expiry sliding with the in-memory one without a write per request. The
+// stored copy lives a quarter TTL longer than memory, so a turn skipped by the
+// throttle cannot leave it expiring before the in-memory binding.
 func (p *sessionAffinityPersistence) Remember(cacheKey, authID string) {
 	if p == nil || cacheKey == "" || authID == "" {
 		return
@@ -82,7 +84,7 @@ func (p *sessionAffinityPersistence) Remember(cacheKey, authID string) {
 	if client == nil {
 		return
 	}
-	if _, errSet := client.KVSet(context.Background(), sessionAffinityPersistKey(cacheKey), []byte(authID), kvstore.KVSetOptions{EX: p.ttl}); errSet != nil {
+	if _, errSet := client.KVSet(context.Background(), sessionAffinityPersistKey(cacheKey), []byte(authID), kvstore.KVSetOptions{EX: p.ttl + p.ttl/4}); errSet != nil {
 		p.mu.Lock()
 		delete(p.written, cacheKey)
 		p.mu.Unlock()
