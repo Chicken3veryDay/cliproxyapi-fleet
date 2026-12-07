@@ -3971,6 +3971,9 @@ func TestDevinExecutor_WarnsWhenUpstreamServesUnexpectedModel(t *testing.T) {
 	for _, entry := range hook.AllEntries() {
 		if entry.Level == log.WarnLevel && strings.Contains(entry.Message, "upstream served model \"unexpected-model-xyz\"") {
 			found = true
+			if want := `(sent "swe-2-high", `; !strings.Contains(entry.Message, want) {
+				t.Fatalf("warning %q does not name the sent chat model uid %s", entry.Message, want)
+			}
 			break
 		}
 	}
