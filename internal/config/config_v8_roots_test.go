@@ -22,6 +22,9 @@ func TestV8SaveKnowsEveryConfigRootTheRuntimeReads(t *testing.T) {
 	for _, path := range v8Paths {
 		mapped[strings.Split(path.old, ".")[0]] = true
 	}
+	for _, family := range v8KeyFamilies {
+		mapped[family.old] = true
+	}
 	var unknown []string
 	configType := reflect.TypeOf(Config{})
 	var visit func(reflect.Type)
