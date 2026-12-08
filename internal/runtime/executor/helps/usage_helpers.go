@@ -379,6 +379,10 @@ func (r *UsageReporter) warnModelSubstitution(ctx context.Context) {
 	if providerName == "" {
 		providerName = "unknown"
 	}
+	if expectedModel != r.model {
+		LogWithRequestID(ctx).Warnf("%s executor: upstream served model %q for requested model %q (sent %q, auth_index=%s)", providerName, served, r.model, expectedModel, r.authIndexForLog())
+		return
+	}
 	LogWithRequestID(ctx).Warnf("%s executor: upstream served model %q for requested model %q (auth_index=%s)", providerName, served, r.model, r.authIndexForLog())
 }
 

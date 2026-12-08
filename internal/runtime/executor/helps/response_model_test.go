@@ -286,6 +286,32 @@ func TestUsageReporterRecordsSubstitutedCodexResponseModelAndWarnsOnce(t *testin
 	}
 }
 
+type devinUsageTestExecutor struct{}
+
+func (devinUsageTestExecutor) Identifier() string { return "devin" }
+
+// Relies on the global logrus logger and warning throttle; do not add t.Parallel.
+func TestUsageReporterSubstitutionWarningNamesSentUpstreamModel(t *testing.T) {
+	hook := setupResponseModelLoggerHook(t)
+	ctx := context.Background()
+	auth := &cliproxyauth.Auth{ID: "devin-sent-uid-auth", Index: "auth-index-9", Provider: "devin"}
+	reporter := NewExecutorUsageReporter(ctx, devinUsageTestExecutor{}, "devin/swe-2-1", auth)
+	reporter.SetUpstreamModel("swe-2-1-xhigh")
+	reporter.SetResponseModel("swe-2-high")
+
+	reporter.Publish(ctx, usage.Detail{InputTokens: 1, OutputTokens: 1})
+	reporter.EnsurePublished(ctx)
+
+	warnings := substitutionWarnings(hook)
+	if len(warnings) != 1 {
+		t.Fatalf("substitution warnings = %d, want 1: %#v", len(warnings), warnings)
+	}
+	want := `devin executor: upstream served model "swe-2-high" for requested model "devin/swe-2-1" (sent "swe-2-1-xhigh", auth_index=auth-index-9)`
+	if warnings[0] != want {
+		t.Fatalf("warning = %q, want %q", warnings[0], want)
+	}
+}
+
 // Relies on the global logrus logger; do not add t.Parallel.
 func TestUsageReporterDoesNotWarnWhenCodexResponseModelMatches(t *testing.T) {
 	hook := setupResponseModelLoggerHook(t)
