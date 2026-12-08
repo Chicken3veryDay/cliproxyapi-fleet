@@ -119,8 +119,9 @@ func (g *devinFreeGate) userLocked(key string) *devinFreeUser {
 	return u
 }
 
-// dropIfIdleLocked forgets a user with nothing to remember, so the map only
-// holds users that were limited recently.
+// dropIfIdleLocked forgets a user with nothing to remember: no held, in-flight
+// or probing call, no latch or fragile period, and no admission in the last
+// hour that keep-warm still counts.
 func (g *devinFreeGate) dropIfIdleLocked(key string, u *devinFreeUser, now time.Time) {
 	if u.held != 0 || u.inFlight != 0 || u.probe != nil || !u.frozenUntil.IsZero() || now.Before(u.fragileUntil) || g.users[key] != u {
 		return
