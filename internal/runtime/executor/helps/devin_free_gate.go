@@ -3,6 +3,7 @@ package helps
 import (
 	"context"
 	"io"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -54,8 +55,9 @@ type devinFreeGate struct {
 type devinFreeUser struct {
 	// frozenUntil is the stated reset; non-zero means latched (frozen before it,
 	// probing after it) until an upstream frame is accepted.
-	frozenUntil  time.Time
-	probeOut     bool
+	frozenUntil time.Time
+	// probe is the outstanding probe, nil when none is out.
+	probe        *DevinFreeTicket
 	nextProbe    time.Time
 	fragileUntil time.Time
 	nextPaced    time.Time
@@ -106,6 +108,14 @@ func (g *devinFreeGate) userLocked(key string) *devinFreeUser {
 	return u
 }
 
+// dropIfIdleLocked forgets a user with nothing to remember, so the map only
+// holds users that were limited recently.
+func (g *devinFreeGate) dropIfIdleLocked(key string, u *devinFreeUser, now time.Time) {
+	if u.held == 0 && u.probe == nil && u.frozenUntil.IsZero() && !now.Before(u.fragileUntil) && g.users[key] == u {
+		delete(g.users, key)
+	}
+}
+
 func (u *devinFreeUser) notifyLocked() {
 	close(u.changed)
 	u.changed = make(chan struct{})
@@ -116,11 +126,17 @@ func (g *devinFreeGate) acquire(ctx context.Context, key string) (*DevinFreeTick
 	phase := ""
 	counted := false
 	g.mu.Lock()
-	u := g.userLocked(key)
+	u := g.users[key]
+	if u == nil {
+		// Never limited (or idle again): nothing to shape.
+		g.mu.Unlock()
+		return &DevinFreeTicket{gate: g, key: key}, nil
+	}
 	defer func() {
 		if counted {
 			u.held--
 		}
+		g.dropIfIdleLocked(key, u, g.now())
 		g.mu.Unlock()
 	}()
 	for {
@@ -133,12 +149,11 @@ func (g *devinFreeGate) acquire(ctx context.Context, key string) (*DevinFreeTick
 		case !u.frozenUntil.IsZero():
 			phase = "probing"
 			switch {
-			case u.probeOut:
+			case u.probe != nil:
 				// Woken by the outstanding probe's verdict.
 			case now.Before(u.nextProbe):
 				wake = u.nextProbe
 			default:
-				u.probeOut = true
 				u.nextProbe = now.Add(devinFreeProbeInterval)
 				admit, probe = true, true
 			}
@@ -157,7 +172,11 @@ func (g *devinFreeGate) acquire(ctx context.Context, key string) (*DevinFreeTick
 			if held := now.Sub(entered); held >= devinFreeHoldLogMin {
 				log.Infof("devin free gate: admitted after %s held (%s) user=%s probe=%t", held.Round(time.Second), phase, key, probe)
 			}
-			return &DevinFreeTicket{gate: g, key: key, probe: probe}, nil
+			ticket := &DevinFreeTicket{gate: g, key: key}
+			if probe {
+				u.probe = ticket
+			}
+			return ticket, nil
 		}
 		if !counted {
 			counted = true
@@ -193,9 +212,8 @@ func (g *devinFreeGate) held(key string) int {
 // DevinFreeTicket is one admitted upstream call. Accepted reports the first
 // upstream data frame and Finish the call's end; both are safe on a nil ticket.
 type DevinFreeTicket struct {
-	gate  *devinFreeGate
-	key   string
-	probe bool
+	gate *devinFreeGate
+	key  string
 
 	mu       sync.Mutex
 	accepted bool
@@ -218,14 +236,18 @@ func (t *DevinFreeTicket) Accepted() {
 	g := t.gate
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	u := g.userLocked(t.key)
-	if t.probe {
-		u.probeOut = false
-	}
-	if u.frozenUntil.IsZero() {
+	u := g.users[t.key]
+	if u == nil {
 		return
 	}
+	if u.probe == t {
+		u.probe = nil
+	}
 	now := g.now()
+	if u.frozenUntil.IsZero() {
+		g.dropIfIdleLocked(t.key, u, now)
+		return
+	}
 	u.frozenUntil = time.Time{}
 	u.fragileUntil = now.Add(devinFreeFragile)
 	u.nextPaced = now.Add(devinFreePaceStart)
@@ -249,14 +271,21 @@ func (t *DevinFreeTicket) Finish(err error) {
 	g := t.gate
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	u := g.userLocked(t.key)
+	refused := err != nil && strings.Contains(strings.ToLower(err.Error()), "free model rate limit")
+	u := g.users[t.key]
+	if u == nil {
+		if !refused {
+			return
+		}
+		u = g.userLocked(t.key)
+	}
+	now := g.now()
 	changed := false
-	if t.probe && u.probeOut {
-		u.probeOut = false
+	if u.probe == t {
+		u.probe = nil
 		changed = true
 	}
-	if err != nil && strings.Contains(strings.ToLower(err.Error()), "free model rate limit") {
-		now := g.now()
+	if refused {
 		until := now.Add(devinFreeDefaultFreeze)
 		if reset := DevinRateLimitResetAfter(err.Error(), now); reset != nil {
 			until = now.Add(*reset)
@@ -273,6 +302,7 @@ func (t *DevinFreeTicket) Finish(err error) {
 	if changed {
 		u.notifyLocked()
 	}
+	g.dropIfIdleLocked(t.key, u, now)
 }
 
 type devinFreeTicketKey struct{}
@@ -292,13 +322,15 @@ func DevinFreeTicketFrom(ctx context.Context) *DevinFreeTicket {
 	return t
 }
 
-// WatchBody marks the ticket accepted when body yields the start of a frame
-// that is not the end-of-stream trailer (Devin refuses with a lone trailer).
-func (t *DevinFreeTicket) WatchBody(body io.ReadCloser) io.ReadCloser {
-	if t == nil || body == nil {
-		return body
+// WatchResponse marks the ticket accepted when a successful response body
+// yields the start of a Connect frame that is not the end-of-stream trailer
+// (Devin refuses with a lone trailer). Error bodies are not Connect frames and
+// are never watched.
+func (t *DevinFreeTicket) WatchResponse(resp *http.Response) {
+	if t == nil || resp == nil || resp.Body == nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return
 	}
-	return &devinFreeWatchedBody{ReadCloser: body, ticket: t}
+	resp.Body = &devinFreeWatchedBody{ReadCloser: resp.Body, ticket: t}
 }
 
 type devinFreeWatchedBody struct {

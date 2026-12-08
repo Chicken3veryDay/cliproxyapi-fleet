@@ -1,8 +1,13 @@
 package helps
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -288,5 +293,113 @@ func TestDevinFreeGateKey(t *testing.T) {
 				t.Fatalf("devinFreeGateKey = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// latchedProbe freezes user-a, waits out the reset and admits one probe.
+func latchedProbe(t *testing.T, clock *fakeGateClock, gate *devinFreeGate) *DevinFreeTicket {
+	t.Helper()
+	first := mustAdmit(t, startAcquire(context.Background(), gate, "user-a"))
+	first.Finish(testFreeLimitErr{msg: testFreeLimitMessage})
+	clock.advance(3 * time.Minute)
+	return mustAdmit(t, startAcquire(context.Background(), gate, "user-a"))
+}
+
+// An HTTP error body is not a Connect frame: reading it must not release a
+// latched user, whatever its first byte.
+func TestDevinFreeGate_HTTPErrorBodyDoesNotReleaseProbe(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{http.StatusServiceUnavailable, "Service Unavailable"},
+		{http.StatusBadGateway, "<html>bad gateway</html>"},
+		{http.StatusTooManyRequests, "Too Many Requests"},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			clock := newFakeGateClock()
+			gate := newDevinFreeGate(clock.Now, clock.At)
+			probe := latchedProbe(t, clock, gate)
+			resp := &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body))}
+			probe.WatchResponse(resp)
+			if _, err := io.ReadAll(resp.Body); err != nil {
+				t.Fatal(err)
+			}
+			probe.Finish(errors.New("upstream returned " + http.StatusText(tc.status)))
+
+			gate.mu.Lock()
+			latched := !gate.users["user-a"].frozenUntil.IsZero()
+			gate.mu.Unlock()
+			if !latched {
+				t.Fatal("HTTP error body released the latched user")
+			}
+		})
+	}
+}
+
+func TestDevinFreeGate_ConnectDataFrameReleasesProbe(t *testing.T) {
+	clock := newFakeGateClock()
+	gate := newDevinFreeGate(clock.Now, clock.At)
+	probe := latchedProbe(t, clock, gate)
+	resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(WrapConnectEnvelope([]byte("x"))))}
+	probe.WatchResponse(resp)
+	if _, err := io.ReadAll(resp.Body); err != nil {
+		t.Fatal(err)
+	}
+	gate.mu.Lock()
+	latched := !gate.users["user-a"].frozenUntil.IsZero()
+	gate.mu.Unlock()
+	if latched {
+		t.Fatal("first Connect data frame did not release the user")
+	}
+	probe.Finish(nil)
+}
+
+// A probe accepted in an earlier latch must not free the probe slot of a
+// later latch when it finally ends.
+func TestDevinFreeGate_StaleProbeFinishKeepsCurrentProbeSlot(t *testing.T) {
+	clock := newFakeGateClock()
+	gate := newDevinFreeGate(clock.Now, clock.At)
+	p1 := latchedProbe(t, clock, gate)
+	p1.Accepted() // P1 keeps streaming.
+	clock.advance(devinFreePaceStart)
+
+	refused := mustAdmit(t, startAcquire(context.Background(), gate, "user-a"))
+	refused.Finish(testFreeLimitErr{msg: testFreeLimitMessage})
+	clock.advance(3 * time.Minute)
+	p2 := mustAdmit(t, startAcquire(context.Background(), gate, "user-a"))
+	waiter := startAcquire(context.Background(), gate, "user-a")
+	waitHeld(t, gate, "user-a", 1)
+
+	clock.advance(devinFreeProbeInterval + time.Second)
+	p1.Finish(nil)
+	select {
+	case <-waiter:
+		t.Fatal("a stale probe's end admitted a second probe while the current one is out")
+	case <-time.After(200 * time.Millisecond):
+	}
+	p2.Finish(nil)
+	clock.advance(devinFreeProbeInterval)
+	mustAdmit(t, waiter).Finish(nil)
+}
+
+// Users that are never limited leave no state behind, and a user's state goes
+// once it is idle again.
+func TestDevinFreeGate_IdleUsersAreNotKept(t *testing.T) {
+	clock := newFakeGateClock()
+	gate := newDevinFreeGate(clock.Now, clock.At)
+	for i := 0; i < 5; i++ {
+		mustAdmit(t, startAcquire(context.Background(), gate, "user-"+strconv.Itoa(i))).Finish(nil)
+	}
+	probe := latchedProbe(t, clock, gate)
+	probe.Accepted()
+	probe.Finish(nil)
+	clock.advance(devinFreeFragile)
+	mustAdmit(t, startAcquire(context.Background(), gate, "user-a")).Finish(nil)
+	gate.mu.Lock()
+	n := len(gate.users)
+	gate.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("users kept = %d, want 0", n)
 	}
 }
