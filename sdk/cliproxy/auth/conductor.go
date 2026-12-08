@@ -210,6 +210,7 @@ type Manager struct {
 	lazyAntigravityCatalog    func(context.Context, string)
 	inFlightTracker           *inFlightTracker
 	concurrency               *concurrencyController
+	devinFreezes              devinFreezeBook
 	concurrencyServer         atomic.Pointer[concurrencyLeaseServer]
 	concurrencyStreams        sync.Map
 	store                     Store
@@ -327,6 +328,7 @@ func NewManager(store Store, selector Selector, hook Hook) *Manager {
 		providerOffsets:       make(map[string]int),
 		modelPoolOffsets:      make(map[string]map[string]int),
 	}
+	manager.concurrency.peer = manager
 	manager.antigravitySuppressionOwner.Store(NextAntigravitySuppressionOwnerID())
 	// atomic.Value requires non-nil initial value.
 	manager.runtimeConfig.Store(&internalconfig.Config{})

@@ -368,3 +368,35 @@ func (b *devinFreeWatchedBody) Read(p []byte) (int, error) {
 	}
 	return n, err
 }
+
+func init() {
+	cliproxyauth.SetDevinPeerFreezeHook(freezeDevinFreeGateFromPeer)
+}
+
+// freezeDevinFreeGateFromPeer holds this hub's calls for a Devin user the
+// other hub was refused for, including calls already past selection.
+func freezeDevinFreeGateFromPeer(f cliproxyauth.DevinFreeze) {
+	defaultDevinFreeGate.freezeFromPeer(f.User, f.Until)
+}
+
+// freezeFromPeer latches key until until, as a local refusal with that reset
+// would, without shortening a later latch already in place.
+func (g *devinFreeGate) freezeFromPeer(key string, until time.Time) {
+	key = strings.TrimSpace(key)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := g.now()
+	if key == "" || !until.After(now) {
+		return
+	}
+	u := g.userLocked(key)
+	probing := !u.frozenUntil.IsZero() && !now.Before(u.frozenUntil)
+	if !probing && !until.After(u.frozenUntil) {
+		return
+	}
+	u.frozenUntil = until
+	u.nextProbe = until
+	u.fragileUntil = now.Add(devinFreeFragile)
+	u.notifyLocked()
+	log.Infof("devin free gate: free-model limit reported by the peer hub, holding calls until %s user=%s", until.UTC().Format(time.RFC3339), key)
+}

@@ -42,16 +42,18 @@ const (
 var errCoordinatorDown = errors.New("concurrency coordinator unavailable")
 
 type coordinatorAcquireRequest struct {
-	Pool     string `json:"pool"`
-	Provider string `json:"provider"`
-	Session  string `json:"session"`
-	Holder   string `json:"holder"`
+	Pool         string        `json:"pool"`
+	Provider     string        `json:"provider"`
+	Session      string        `json:"session"`
+	Holder       string        `json:"holder"`
+	DevinFreezes []DevinFreeze `json:"devin_freezes,omitempty"`
 }
 
 type coordinatorAcquireResponse struct {
-	Lease     string `json:"lease"`
-	Limit     int    `json:"limit"`
-	Unlimited bool   `json:"unlimited,omitempty"`
+	Lease        string        `json:"lease"`
+	Limit        int           `json:"limit"`
+	Unlimited    bool          `json:"unlimited,omitempty"`
+	DevinFreezes []DevinFreeze `json:"devin_freezes,omitempty"`
 }
 
 type coordinatorReleaseRequest struct {
@@ -60,11 +62,13 @@ type coordinatorReleaseRequest struct {
 }
 
 type coordinatorRenewRequest struct {
-	Leases []string `json:"leases"`
+	Leases       []string      `json:"leases"`
+	DevinFreezes []DevinFreeze `json:"devin_freezes,omitempty"`
 }
 
 type coordinatorRenewResponse struct {
-	Unknown []string `json:"unknown,omitempty"`
+	Unknown      []string      `json:"unknown,omitempty"`
+	DevinFreezes []DevinFreeze `json:"devin_freezes,omitempty"`
 }
 
 // CoordinatorStatus describes the peer proxy's link to its coordinator.
@@ -92,6 +96,10 @@ type concurrencyCoordinatorClient struct {
 	fallbacks uint64
 	leases    map[string]*remoteSlotLease
 	stop      chan struct{}
+	// exchange shares Devin free-model refusals with the coordinator; kick
+	// asks the renew loop to send a new one at once.
+	exchange devinFreezeExchange
+	kick     chan struct{}
 }
 
 type remoteSlotLease struct {
@@ -131,10 +139,51 @@ func (c *concurrencyCoordinatorClient) reconfigure(cfg internalconfig.Concurrenc
 		}},
 		leases: make(map[string]*remoteSlotLease),
 		stop:   make(chan struct{}),
+		kick:   make(chan struct{}, 1),
 	}
 	go client.renewLoop()
 	log.Infof("concurrency queue: taking shared slots from coordinator %s as %q", base, holder)
 	return client
+}
+
+func (c *concurrencyCoordinatorClient) setExchange(exchange devinFreezeExchange) {
+	c.mu.Lock()
+	c.exchange = exchange
+	c.mu.Unlock()
+}
+
+func (c *concurrencyCoordinatorClient) currentExchange() devinFreezeExchange {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.exchange
+}
+
+func (c *concurrencyCoordinatorClient) outgoingFreezes() []DevinFreeze {
+	if exchange := c.currentExchange(); exchange != nil {
+		return exchange.devinFreezesForPeer()
+	}
+	return nil
+}
+
+func (c *concurrencyCoordinatorClient) mergeFreezes(freezes []DevinFreeze) {
+	if len(freezes) == 0 {
+		return
+	}
+	if exchange := c.currentExchange(); exchange != nil {
+		exchange.mergePeerDevinFreezes(freezes)
+	}
+}
+
+// kickSync sends this hub's refusals to the coordinator without waiting for
+// the next renew tick.
+func (c *concurrencyCoordinatorClient) kickSync() {
+	if c == nil {
+		return
+	}
+	select {
+	case c.kick <- struct{}{}:
+	default:
+	}
 }
 
 func (c *concurrencyCoordinatorClient) close() {
@@ -180,7 +229,7 @@ func (c *concurrencyCoordinatorClient) acquire(ctx context.Context, pool, provid
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	body, errEncode := json.Marshal(coordinatorAcquireRequest{Pool: pool, Provider: provider, Session: c.holder + "/" + session, Holder: c.holder})
+	body, errEncode := json.Marshal(coordinatorAcquireRequest{Pool: pool, Provider: provider, Session: c.holder + "/" + session, Holder: c.holder, DevinFreezes: c.outgoingFreezes()})
 	if errEncode != nil {
 		return nil, errEncode
 	}
@@ -196,6 +245,7 @@ func (c *concurrencyCoordinatorClient) acquire(ctx context.Context, pool, provid
 	c.downUntil = time.Time{}
 	c.lastErr = ""
 	c.mu.Unlock()
+	c.mergeFreezes(resp.DevinFreezes)
 	if resp.Unlimited || resp.Lease == "" {
 		return noopSlotRelease{}, nil
 	}
@@ -273,6 +323,8 @@ func (c *concurrencyCoordinatorClient) renewLoop() {
 			return
 		case <-ticker.C:
 			c.renewOnce()
+		case <-c.kick:
+			c.renewOnce()
 		}
 	}
 }
@@ -284,10 +336,13 @@ func (c *concurrencyCoordinatorClient) renewOnce() {
 		ids = append(ids, id)
 	}
 	c.mu.Unlock()
-	if len(ids) == 0 {
+	freezes := c.outgoingFreezes()
+	// With no lease to renew the call still runs when refusals are shared, so
+	// both hubs learn of each other's within one tick.
+	if len(ids) == 0 && c.currentExchange() == nil {
 		return
 	}
-	body, errEncode := json.Marshal(coordinatorRenewRequest{Leases: ids})
+	body, errEncode := json.Marshal(coordinatorRenewRequest{Leases: ids, DevinFreezes: freezes})
 	if errEncode != nil {
 		return
 	}
@@ -298,6 +353,7 @@ func (c *concurrencyCoordinatorClient) renewOnce() {
 		log.Debugf("concurrency queue: renew %d leases: %v", len(ids), errPost)
 		return
 	}
+	c.mergeFreezes(resp.DevinFreezes)
 	if len(resp.Unknown) > 0 {
 		log.Warnf("concurrency queue: coordinator no longer knows %d of our leases (expired or restarted)", len(resp.Unknown))
 	}
@@ -451,10 +507,11 @@ func (s *concurrencyLeaseServer) handleAcquire(w http.ResponseWriter, r *http.Re
 		http.Error(w, "invalid acquire request", http.StatusBadRequest)
 		return
 	}
+	s.manager.mergePeerDevinFreezes(req.DevinFreezes)
 	cfg, _ := s.manager.concurrency.settings()
 	settings := cfg.PoolSettings(req.Provider)
 	if !settings.Enabled {
-		writeCoordinatorJSON(w, coordinatorAcquireResponse{Unlimited: true})
+		writeCoordinatorJSON(w, coordinatorAcquireResponse{Unlimited: true, DevinFreezes: s.manager.devinFreezesForPeer()})
 		return
 	}
 	queue := s.manager.concurrency.queue
@@ -470,7 +527,7 @@ func (s *concurrencyLeaseServer) handleAcquire(w http.ResponseWriter, r *http.Re
 	s.mu.Lock()
 	s.leases[id] = &peerLease{slot: slot, holder: req.Holder, pool: req.Pool, expires: queue.now().Add(s.ttl)}
 	s.mu.Unlock()
-	writeCoordinatorJSON(w, coordinatorAcquireResponse{Lease: id, Limit: queue.limitOf(req.Pool)})
+	writeCoordinatorJSON(w, coordinatorAcquireResponse{Lease: id, Limit: queue.limitOf(req.Pool), DevinFreezes: s.manager.devinFreezesForPeer()})
 }
 
 func (s *concurrencyLeaseServer) handleRelease(w http.ResponseWriter, r *http.Request) {
@@ -505,6 +562,7 @@ func (s *concurrencyLeaseServer) handleRenew(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "invalid renew request", http.StatusBadRequest)
 		return
 	}
+	s.manager.mergePeerDevinFreezes(req.DevinFreezes)
 	expires := s.manager.concurrency.queue.now().Add(s.ttl)
 	var resp coordinatorRenewResponse
 	s.mu.Lock()
@@ -516,6 +574,7 @@ func (s *concurrencyLeaseServer) handleRenew(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	s.mu.Unlock()
+	resp.DevinFreezes = s.manager.devinFreezesForPeer()
 	writeCoordinatorJSON(w, resp)
 }
 
