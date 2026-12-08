@@ -697,3 +697,78 @@ func TestManagerResultSaveWaitsForCooldownStoreTransition(t *testing.T) {
 		t.Fatalf("new store save count = %d, want 1", got)
 	}
 }
+
+func registerRateLimitedAuths(t *testing.T, manager *Manager, ids ...string) {
+	t.Helper()
+	for _, id := range ids {
+		auth := &Auth{ID: id, Provider: "xai", Status: StatusActive}
+		if _, errRegister := manager.Register(WithSkipPersist(context.Background()), auth); errRegister != nil {
+			t.Fatalf("Register(%s) returned error: %v", id, errRegister)
+		}
+	}
+}
+
+func markRateLimited(manager *Manager, id string) {
+	manager.MarkResult(context.Background(), Result{
+		AuthID:   id,
+		Provider: "xai",
+		Model:    "grok-4",
+		Success:  false,
+		Error:    &Error{Message: "rate limited", HTTPStatus: 429},
+	})
+}
+
+func savedCooldownAuthIDs(store *recordingCooldownStateStore) map[string]bool {
+	ids := make(map[string]bool)
+	for _, record := range store.savedRecords() {
+		ids[record.AuthID] = true
+	}
+	return ids
+}
+
+// Turning cooldown saving on by config reload must end with the store holding
+// both the cooldowns already on disk and the ones the hub knows in memory;
+// otherwise a restart re-probes credentials known to be limited.
+func TestManagerEnablingCooldownSavingKeepsDiskAndMemoryCooldowns(t *testing.T) {
+	source := NewManager(nil, nil, nil)
+	sourceStore := &recordingCooldownStateStore{}
+	source.SetCooldownStateStore(sourceStore)
+	registerRateLimitedAuths(t, source, "on-disk")
+	markRateLimited(source, "on-disk")
+	diskRecords := sourceStore.savedRecords()
+	if len(diskRecords) == 0 {
+		t.Fatal("setup: no cooldown record for on-disk")
+	}
+
+	for _, tc := range []struct {
+		name string
+		disk []CooldownStateRecord
+		want []string
+	}{
+		{name: "empty disk", want: []string{"in-memory"}},
+		{name: "disk has other cooldowns", disk: diskRecords, want: []string{"in-memory", "on-disk"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := NewManager(nil, nil, nil)
+			registerRateLimitedAuths(t, manager, "in-memory", "on-disk")
+			markRateLimited(manager, "in-memory")
+
+			store := &recordingCooldownStateStore{load: tc.disk}
+			if !manager.ApplyConfigWithCooldownStateStore(context.Background(), &internalconfig.Config{SaveCooldownStatus: true}, store) {
+				t.Fatal("ApplyConfigWithCooldownStateStore() = false")
+			}
+			if got := store.saveCount.Load(); got != 0 {
+				t.Fatalf("the new store was written %d times before its records were loaded", got)
+			}
+			if errRestore := manager.RestoreCooldownStates(context.Background()); errRestore != nil {
+				t.Fatalf("RestoreCooldownStates() returned error: %v", errRestore)
+			}
+			saved := savedCooldownAuthIDs(store)
+			for _, id := range tc.want {
+				if !saved[id] {
+					t.Fatalf("store is missing the cooldown of %s; saved %v", id, saved)
+				}
+			}
+		})
+	}
+}

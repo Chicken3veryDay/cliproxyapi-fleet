@@ -147,13 +147,17 @@ func newRoutingSelectorWithExisting(state routingRuntimeState, existing coreauth
 	}
 	if state.sessionAffinity {
 		subagents := state.sessionAffinitySubagents
-		selector = coreauth.NewSessionAffinitySelectorWithConfig(coreauth.SessionAffinityConfig{
+		affinity := coreauth.NewSessionAffinitySelectorWithConfig(coreauth.SessionAffinityConfig{
 			Fallback:         selector,
 			TTL:              state.sessionAffinityTTL,
 			SubagentAffinity: &subagents,
 			RebindOn:         state.sessionAffinityRebindOn,
 			RebindOnModels:   state.sessionAffinityRebindOnModels,
 		})
+		if previous, ok := existing.(*coreauth.SessionAffinitySelector); ok {
+			affinity.AdoptBindings(previous)
+		}
+		selector = affinity
 	}
 	return selector
 }

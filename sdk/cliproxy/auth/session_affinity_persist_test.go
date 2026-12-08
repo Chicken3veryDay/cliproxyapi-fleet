@@ -158,3 +158,18 @@ func TestSessionAffinityPersistedBindingIgnoresRemovedCredential(t *testing.T) {
 		t.Fatalf("turn after restart without the stored credential = %q, want %q", got, h.other.ID)
 	}
 }
+
+// A turn inside the write throttle slides only the in-memory expiry. The stored
+// binding must still be there for a restart until that later expiry.
+func TestSessionAffinityPersistedBindingOutlivesThrottledTurns(t *testing.T) {
+	h := newPersistHarness(t)
+	auths := []*Auth{h.other, h.first}
+	h.turn([]*Auth{h.first}, nil)
+	h.clock.Advance(14 * time.Minute)
+	h.turn(auths, nil) // throttled: memory now expires at 74 minutes, the store was written at 0
+	h.clock.Advance(51 * time.Minute)
+	h.restart()
+	if got := h.turn(auths, nil); got != h.first.ID {
+		t.Fatalf("turn after restart 51 minutes after the last use = %q, want %q", got, h.first.ID)
+	}
+}

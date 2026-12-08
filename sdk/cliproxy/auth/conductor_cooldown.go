@@ -475,6 +475,10 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 		return errLoad
 	}
 	if len(records) == 0 {
+		// Saving may have just been turned on by a reload while credentials are
+		// already cooling; until the next cooldown change the store would be empty
+		// and a restart would re-probe every limited credential.
+		m.persistCooldownStates(context.Background())
 		return nil
 	}
 

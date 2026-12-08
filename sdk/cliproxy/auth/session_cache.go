@@ -1994,6 +1994,15 @@ func (c *SessionCache) InvalidateSessions(sessionIDs []string) int {
 	return removed
 }
 
+func (c *SessionCache) setProtectModel(protect func(string) bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.protectModel = protect
+	c.mu.Unlock()
+}
+
 // Stop terminates the background cleanup goroutine.
 func (c *SessionCache) Stop() {
 	if c == nil {

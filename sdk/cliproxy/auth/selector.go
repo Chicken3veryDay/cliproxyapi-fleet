@@ -20,6 +20,7 @@ import (
 	"github.com/MoeForge/moego/regexp"
 	log "github.com/sirupsen/logrus"
 
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialweight"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -1436,7 +1437,17 @@ type SessionAffinitySelector struct {
 	rebindOnQuotaOnly   bool
 	rebindOnNever       bool
 	rebindOnNeverModels atomic.Pointer[map[string]struct{}]
+	ttl                 time.Duration
+	lifecycle           atomic.Int32
 }
+
+const (
+	selectorActive int32 = iota
+	// selectorHandedOff: a replacement adopted the bindings, so Stop leaves the
+	// shared cache and matcher running.
+	selectorHandedOff
+	selectorStopped
+)
 
 const (
 	// SessionAffinityRebindOnAny rebinds the session on any credential-attributed failure (default).
@@ -1651,8 +1662,56 @@ func isStateBlockedByQuotaOrAuth(unavailable bool, quota QuotaState, nextRetryAf
 	return nextRetryAfter.IsZero() && quota.NextRecoverAt.IsZero()
 }
 
+// boundAuthOnlyTransientlyOut reports whether a bound credential that this request
+// cannot use should keep its sessions. Under rebind-on quota or never, anything
+// short of a quota or auth block keeps them. Under rebind-on any, only a credential
+// with no block at all does: it is out for this request alone, as after a network
+// or DNS failure, which cools nothing, and its prompt cache is still warm. Any is
+// never stickier than quota, so the quota rule must hold as well.
+func (s *SessionAffinitySelector) boundAuthOnlyTransientlyOut(ctx context.Context, auth *Auth, routeModel, checkModel string, opts cliproxyexecutor.Options, cfg *internalconfig.Config, now time.Time) bool {
+	if isAuthBlockedByQuotaOrAuthForAntigravityRequest(ctx, auth, routeModel, checkModel, opts, cfg, now, opts.Headers) {
+		return false
+	}
+	if s.rebindOnQuotaOnly || s.rebindNeverForModel(routeModel) {
+		return true
+	}
+	blocked, _, _ := isAuthBlockedForModelForRequest(ctx, auth, checkModel, now, opts.Headers)
+	return !blocked
+}
+
+// paidKeySupersededBySubscription reports whether authID is a paid fallback key
+// whose provider has a usable subscription again. Such a key is left out of
+// selection on purpose by preferSubscriptions, and its sessions belong on the
+// subscription. Usable means what Pick feeds preferSubscriptions.
+func paidKeySupersededBySubscription(ctx context.Context, candidates []*Auth, authID, model string, now time.Time) bool {
+	var bound *Auth
+	others := make([]*Auth, 0, len(candidates))
+	for _, candidate := range candidates {
+		if candidate == nil {
+			continue
+		}
+		if candidate.ID == authID {
+			bound = candidate
+			continue
+		}
+		others = append(others, candidate)
+	}
+	if !isPaidKey(bound) || len(others) == 0 {
+		return false
+	}
+	usable, errAvailable := getSelectorAvailableAuthsAcrossPriorities(ctx, others, "", model, now)
+	if errAvailable != nil {
+		return false
+	}
+	_, ok := subscribedProviders(usable)[executorKeyFromAuth(bound)]
+	return ok
+}
+
 func (s *SessionAffinitySelector) shouldPreserveBindingWhenUnavailable(ctx context.Context, candidates []*Auth, model string, opts cliproxyexecutor.Options, authID string, now time.Time) bool {
-	if s == nil || (!s.rebindOnQuotaOnly && !s.rebindNeverForModel(model)) || authID == "" {
+	if s == nil || authID == "" {
+		return false
+	}
+	if paidKeySupersededBySubscription(ctx, candidates, authID, model, now) {
 		return false
 	}
 	if ctx != nil {
@@ -1662,9 +1721,15 @@ func (s *SessionAffinitySelector) shouldPreserveBindingWhenUnavailable(ctx conte
 			return ok
 		}
 	}
+	// Without the manager's candidate set there is no per-request exclusion: a bound
+	// credential that is unavailable here is blocked or ineligible, so under rebind-on
+	// any it is never only transiently out.
+	if !s.rebindOnQuotaOnly && !s.rebindNeverForModel(model) {
+		return false
+	}
 	for _, candidate := range candidates {
 		if candidate != nil && candidate.ID == authID {
-			return !isAuthBlockedByQuotaOrAuthForAntigravityRequest(ctx, candidate, model, model, opts, nil, now, opts.Headers)
+			return s.boundAuthOnlyTransientlyOut(ctx, candidate, model, model, opts, nil, now)
 		}
 	}
 	return false
@@ -1726,10 +1791,44 @@ func NewSessionAffinitySelectorWithConfig(cfg SessionAffinityConfig) *SessionAff
 		subagentAffinity:  subagentAffinity,
 		rebindOnQuotaOnly: rebindMode == SessionAffinityRebindOnQuota,
 		rebindOnNever:     rebindMode == SessionAffinityRebindOnNever,
+		ttl:               cfg.TTL,
 	}
 	cache.protectModel = selector.isPerModelRebindNever
 	selector.SetRebindOnModels(cfg.RebindOnModels)
 	return selector
+}
+
+// AdoptBindings moves previous's session bindings, LCP prefixes and binding
+// persistence into s, so a routing config reload does not send live sessions to
+// another credential with a cold prompt cache. Bindings carry their expiry, so
+// they are adopted only when both selectors use the same TTL. Call it before
+// installing s; previous's Stop then leaves the adopted state alone.
+func (s *SessionAffinitySelector) AdoptBindings(previous *SessionAffinitySelector) bool {
+	if s == nil || previous == nil || s == previous || s.ttl != previous.ttl || previous.cache == nil {
+		return false
+	}
+	// A stopped replacement would never stop the adopted cache's cleanup loop.
+	if s.lifecycle.Load() != selectorActive {
+		return false
+	}
+	// Claiming previous makes handoff and Stop mutually exclusive: a stopped
+	// selector's cache has no cleanup loop left to adopt, and a handed-off one's
+	// Stop must not stop the state its replacement now serves from.
+	if !previous.lifecycle.CompareAndSwap(selectorActive, selectorHandedOff) {
+		return false
+	}
+	if s.cache != nil && s.cache != previous.cache {
+		s.cache.Stop()
+	}
+	s.cache = previous.cache
+	s.cache.setProtectModel(s.isPerModelRebindNever)
+	if previous.matcher != nil {
+		s.matcher = previous.matcher
+	}
+	if previous.persist != nil {
+		s.persist = previous.persist
+	}
+	return true
 }
 
 // Trees returns a backward-compatible in-memory session tree store.
@@ -3150,7 +3249,7 @@ func truncateSessionID(id string) string {
 
 // Stop releases resources held by the selector.
 func (s *SessionAffinitySelector) Stop() {
-	if s == nil {
+	if s == nil || !s.lifecycle.CompareAndSwap(selectorActive, selectorStopped) {
 		return
 	}
 	if s.cache != nil {
