@@ -32,10 +32,11 @@ type devinFreezeBook struct {
 
 // note records f and reports whether it extends what was known for its user.
 func (b *devinFreezeBook) note(f DevinFreeze, now time.Time) bool {
+	f.User = strings.TrimSpace(f.User)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.pruneLocked(now)
-	if strings.TrimSpace(f.User) == "" || !f.Until.After(now) {
+	if f.User == "" || !f.Until.After(now) {
 		return false
 	}
 	if known, ok := b.users[f.User]; ok && !f.Until.After(known.Until) {
@@ -115,6 +116,7 @@ func (m *Manager) mergePeerDevinFreezes(freezes []DevinFreeze) {
 	}
 	now := time.Now()
 	for _, f := range freezes {
+		f.User = strings.TrimSpace(f.User)
 		if !m.devinFreezes.note(f, now) {
 			continue
 		}

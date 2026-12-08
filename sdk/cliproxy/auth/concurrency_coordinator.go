@@ -348,6 +348,15 @@ func (c *concurrencyCoordinatorClient) renewOnce() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), coordinatorControlBudget)
 	defer cancel()
+	// The heartbeat runs even with no lease, so a hung coordinator must not
+	// keep a closed client's renew loop alive.
+	go func() {
+		select {
+		case <-c.stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	var resp coordinatorRenewResponse
 	if errPost := c.post(ctx, coordinatorRenewPath, body, &resp); errPost != nil {
 		log.Debugf("concurrency queue: renew %d leases: %v", len(ids), errPost)
