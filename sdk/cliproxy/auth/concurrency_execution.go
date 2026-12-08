@@ -82,6 +82,8 @@ type concurrencyController struct {
 	cfg              internalconfig.ConcurrencyQueueConfig
 	defaultStatePath string
 	remote           *concurrencyCoordinatorClient
+	// peer exchanges Devin free-model refusals over the coordinator link.
+	peer devinFreezeExchange
 }
 
 func newConcurrencyController() *concurrencyController {
@@ -93,6 +95,9 @@ func (c *concurrencyController) apply(cfg internalconfig.ConcurrencyQueueConfig)
 	c.cfg = cfg
 	statePath := c.statePathLocked()
 	c.remote = c.remote.reconfigure(cfg.Coordinator, c.queue)
+	if c.remote != nil {
+		c.remote.setExchange(c.peer)
+	}
 	c.mu.Unlock()
 	c.queue.configure(cfg, statePath)
 }

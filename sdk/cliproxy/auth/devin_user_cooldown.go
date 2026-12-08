@@ -64,14 +64,23 @@ func (m *Manager) propagateDevinUserFreeLimitCooldown(ctx context.Context, resul
 		lastErr = cloneError(result.Error)
 	}
 	userID := devinUserID(source)
+	m.coolDevinUser(ctx, userID, source.ID, deadline, lastErr, now)
+	if userID != "" && lastErr != nil {
+		m.noteDevinFreeze(DevinFreeze{User: userID, Until: deadline, Message: lastErr.Message}, now)
+	}
+}
 
+// coolDevinUser cools every registered SWE model of every Devin login of
+// userID (and of sourceID, which may have no user) until deadline. It returns
+// how many logins it found.
+func (m *Manager) coolDevinUser(ctx context.Context, userID, sourceID string, deadline time.Time, lastErr *Error, now time.Time) int {
 	m.mu.RLock()
 	targets := make([]string, 0, 4)
 	for id, candidate := range m.auths {
 		if candidate == nil || !strings.EqualFold(strings.TrimSpace(candidate.Provider), "devin") {
 			continue
 		}
-		if id == source.ID || (userID != "" && devinUserID(candidate) == userID) {
+		if (sourceID != "" && id == sourceID) || (userID != "" && devinUserID(candidate) == userID) {
 			targets = append(targets, id)
 		}
 	}
@@ -113,6 +122,7 @@ func (m *Manager) propagateDevinUserFreeLimitCooldown(ctx context.Context, resul
 		// may swap it) and does nothing when there is none.
 		m.persistCooldownStates(context.Background())
 	}
+	return len(targets)
 }
 
 // applyDevinUserFreeLimitCooldown cools the given models of one login until
