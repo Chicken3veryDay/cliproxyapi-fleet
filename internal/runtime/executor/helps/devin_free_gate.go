@@ -60,6 +60,11 @@ type devinFreeUser struct {
 	fragileUntil time.Time
 	nextPaced    time.Time
 	held         int
+	// inFlight counts admitted foreground calls that have not finished.
+	inFlight int
+	// admitted holds recent admission times (foreground and keep-warm) for
+	// the keep-warm budget, oldest first, pruned to the last hour.
+	admitted []time.Time
 	// changed is closed and replaced on every state change to wake held calls.
 	changed chan struct{}
 }
@@ -157,7 +162,9 @@ func (g *devinFreeGate) acquire(ctx context.Context, key string) (*DevinFreeTick
 			if held := now.Sub(entered); held >= devinFreeHoldLogMin {
 				log.Infof("devin free gate: admitted after %s held (%s) user=%s probe=%t", held.Round(time.Second), phase, key, probe)
 			}
-			return &DevinFreeTicket{gate: g, key: key, probe: probe}, nil
+			u.inFlight++
+			u.recordAdmissionLocked(now)
+			return &DevinFreeTicket{gate: g, key: key, probe: probe, foreground: true}, nil
 		}
 		if !counted {
 			counted = true
@@ -193,9 +200,10 @@ func (g *devinFreeGate) held(key string) int {
 // DevinFreeTicket is one admitted upstream call. Accepted reports the first
 // upstream data frame and Finish the call's end; both are safe on a nil ticket.
 type DevinFreeTicket struct {
-	gate  *devinFreeGate
-	key   string
-	probe bool
+	gate       *devinFreeGate
+	key        string
+	probe      bool
+	foreground bool
 
 	mu       sync.Mutex
 	accepted bool
@@ -250,6 +258,9 @@ func (t *DevinFreeTicket) Finish(err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	u := g.userLocked(t.key)
+	if t.foreground {
+		u.inFlight--
+	}
 	changed := false
 	if t.probe && u.probeOut {
 		u.probeOut = false

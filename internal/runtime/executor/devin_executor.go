@@ -256,7 +256,7 @@ func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		reporter.SetUpstreamModel(chatModelUID)
 	}
 
-	ticket, errGate := helps.AcquireDevinFreeSlot(ctx, auth, chatModelUID)
+	ticket, errGate := helps.AcquireDevinFreeTicket(ctx, auth, chatModelUID, opts.Headers)
 	if errGate != nil {
 		return resp, errGate
 	}
@@ -391,7 +391,7 @@ func (e *DevinExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		reporter.SetUpstreamModel(chatModelUID)
 	}
 
-	ticket, errGate := helps.AcquireDevinFreeSlot(ctx, auth, chatModelUID)
+	ticket, errGate := helps.AcquireDevinFreeTicket(ctx, auth, chatModelUID, opts.Headers)
 	if errGate != nil {
 		return nil, errGate
 	}
