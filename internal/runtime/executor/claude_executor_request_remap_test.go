@@ -1161,3 +1161,85 @@ func TestReverseRemapWrappedCallerMCPToolStaysAnErrorWhenAmbiguous(t *testing.T)
 		t.Fatalf("ambiguous wrapped tool error = %v, want matches multiple declared tools", errReverse)
 	}
 }
+
+// Opus sometimes calls an issued alias without its "mcp__<server>__" prefix
+// ("salt_Read" for "mcp__<server>__salt_Read"). Only the exact tool component
+// of an alias issued in this request restores, and each restore is counted.
+func TestReverseRemapOAuthToolNamesRestoresAliasWithoutServerPrefix(t *testing.T) {
+	body := []byte(`{"tools":[{"name":"Read","input_schema":{"type":"object"}},{"name":"Execute","input_schema":{"type":"object"}}]}`)
+	remapped, reverseMap := remapOAuthToolNamesWithOptions(body, claudeMCPAliasOptions{secret: "serverless-caller"})
+	readAlias := ojson.GetBytes(remapped, "tools.0.name").String()
+	parts, ok := parseClaudeMCPAlias(readAlias)
+	if !ok {
+		t.Fatalf("parseClaudeMCPAlias(%q) failed", readAlias)
+	}
+	bare := parts.toolID + "_" + parts.semantic
+
+	before := claudeMCPServerlessRestores.Load()
+	response := []byte(fmt.Sprintf(`{"content":[{"type":"tool_use","id":"toolu_1","name":%q,"input":{}}]}`, bare))
+	restored, err := restoreClaudeOAuthToolNamesFromResponse(response, reverseMap)
+	if err != nil {
+		t.Fatalf("restoreClaudeOAuthToolNamesFromResponse() error = %v", err)
+	}
+	if got := ojson.GetBytes(restored, "content.0.name").String(); got != "Read" {
+		t.Fatalf("%q restored as %q, want Read", bare, got)
+	}
+	line := []byte(fmt.Sprintf(`data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":%q,"input":{}}}`, bare))
+	restoredLine, errStream := restoreClaudeOAuthToolNamesFromStreamLine(line, reverseMap)
+	if errStream != nil {
+		t.Fatalf("restoreClaudeOAuthToolNamesFromStreamLine() error = %v", errStream)
+	}
+	if got := ojson.GetBytes(helps.JSONPayload(restoredLine), "content_block.name").String(); got != "Read" {
+		t.Fatalf("stream %q restored as %q, want Read", bare, got)
+	}
+	if got := claudeMCPServerlessRestores.Load() - before; got != 2 {
+		t.Fatalf("serverless restores counted %d, want 2", got)
+	}
+
+	otherWord := "abandon"
+	if parts.toolID == otherWord {
+		otherWord = "ability"
+	}
+	for _, name := range []string{
+		otherWord + "_" + parts.semantic, // a word this request never issued
+		parts.toolID + "_Write",          // an issued word on another tool
+		parts.toolID,                     // the word alone
+		"x" + bare,                       // not exact
+	} {
+		response := []byte(fmt.Sprintf(`{"content":[{"type":"tool_use","id":"toolu_1","name":%q,"input":{}}]}`, name))
+		restored, err := restoreClaudeOAuthToolNamesFromResponse(response, reverseMap)
+		if err != nil {
+			t.Fatalf("restoreClaudeOAuthToolNamesFromResponse(%q) error = %v, want fail-open nil", name, err)
+		}
+		if got := ojson.GetBytes(restored, "content.0.name").String(); got != name {
+			t.Fatalf("%q restored as %q, want it forwarded unchanged", name, got)
+		}
+	}
+}
+
+// A declared tool whose own name equals an issued alias's tool component is
+// the tool the model means; it must not be restored to the aliased tool.
+func TestReverseRemapOAuthToolNamesKeepsDeclaredToolNamedLikeBareAlias(t *testing.T) {
+	body := []byte(`{"tools":[{"name":"Read","input_schema":{"type":"object"}}]}`)
+	remapped, _ := remapOAuthToolNamesWithOptions(body, claudeMCPAliasOptions{secret: "serverless-clash-caller"})
+	parts, ok := parseClaudeMCPAlias(ojson.GetBytes(remapped, "tools.0.name").String())
+	if !ok {
+		t.Fatal("parseClaudeMCPAlias failed")
+	}
+	bare := parts.toolID + "_" + parts.semantic
+
+	body = []byte(fmt.Sprintf(`{"tools":[{"name":"Read","input_schema":{"type":"object"}},{"name":%q,"input_schema":{"type":"object"}}]}`, bare))
+	_, reverseMap := remapOAuthToolNamesWithOptions(body, claudeMCPAliasOptions{secret: "serverless-clash-caller"})
+	before := claudeMCPServerlessRestores.Load()
+	response := []byte(fmt.Sprintf(`{"content":[{"type":"tool_use","id":"toolu_1","name":%q,"input":{}}]}`, bare))
+	restored, err := restoreClaudeOAuthToolNamesFromResponse(response, reverseMap)
+	if err != nil {
+		t.Fatalf("restoreClaudeOAuthToolNamesFromResponse() error = %v", err)
+	}
+	if got := ojson.GetBytes(restored, "content.0.name").String(); got != bare {
+		t.Fatalf("%q restored as %q, want the declared tool kept", bare, got)
+	}
+	if claudeMCPServerlessRestores.Load() != before {
+		t.Fatal("a declared tool's own name was counted as a serverless restore")
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
@@ -2623,6 +2624,37 @@ func (resolver claudeMCPAliasResolver) restorePassthroughWrapped(tail string) (s
 	return "", false
 }
 
+// claudeMCPServerlessRestores counts tool calls restored by restoreServerless
+// since the process started.
+var claudeMCPServerlessRestores atomic.Uint64
+
+// restoreServerless maps a name the model wrote as an alias issued in this
+// request without its "mcp__<server>__" prefix ("salt_Read" for
+// "mcp__<server>__salt_Read") back to that alias's tool. Only the exact tool
+// component of one issued alias counts, and never when a declared tool has
+// that name itself; anything else is left for the caller to reject.
+func (resolver claudeMCPAliasResolver) restoreServerless(name string) (string, bool) {
+	matched := ""
+	for _, entry := range resolver.aliases {
+		if entry.original == name {
+			return "", false
+		}
+		if entry.parts.toolID+"_"+entry.parts.semantic != name {
+			continue
+		}
+		if matched != "" {
+			return "", false
+		}
+		matched = entry.original
+	}
+	if matched == "" {
+		return "", false
+	}
+	total := claudeMCPServerlessRestores.Add(1)
+	log.Infof("claude oauth mcp alias: restored tool name %q, an issued alias without its server prefix, as %q (%d since start)", name, matched, total)
+	return matched, true
+}
+
 func parseClaudeMCPAlias(name string) (claudeMCPAliasParts, bool) {
 	if !helps.IsClaudeMCPToolName(name) {
 		return claudeMCPAliasParts{}, false
@@ -2679,6 +2711,12 @@ func (resolver claudeMCPAliasResolver) resolve(name string) (string, bool, error
 	}
 
 	server := claudeMCPAliasServer(name)
+	if server == "" {
+		if original, ok := resolver.restoreServerless(name); ok {
+			return original, true, nil
+		}
+		return "", false, nil
+	}
 	if _, known := resolver.servers[server]; !known {
 		return "", false, nil
 	}
