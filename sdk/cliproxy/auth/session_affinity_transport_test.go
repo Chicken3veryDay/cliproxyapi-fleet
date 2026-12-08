@@ -8,6 +8,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 // A hub that boots before DNS works fails its first calls with "Temporary failure
@@ -215,6 +216,7 @@ func TestSessionAffinityAnyIsNeverStickierThanQuota(t *testing.T) {
 			}
 			opts := cliproxyexecutor.Options{
 				Headers:         http.Header{"Session-Id": []string{"ag-any-vs-quota"}},
+				SourceFormat:    sdktranslator.FormatGemini,
 				OriginalRequest: highThinkingBody,
 			}
 			transient := manager.transientlyUnavailableSessionAffinityAuthIDs(ctx, affinity, []*Auth{currentA}, routeModel, opts, time.Now())
