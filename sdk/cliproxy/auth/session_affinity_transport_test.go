@@ -147,3 +147,83 @@ func TestManagerSessionAffinityLeavesPaidKeyWhenSubscriptionReturns(t *testing.T
 		})
 	}
 }
+
+// The manager prevalidates candidates against each credential's upstream model, so
+// a cooldown recorded under the route alias does not make a subscription unusable.
+// A paid key that preferSubscriptions drops in favour of that subscription must
+// give up its sessions, or they stay bound to it while the subscription serves them.
+func TestSessionAffinityPaidKeySupersededMatchesPreferSubscriptions(t *testing.T) {
+	const model = "affinity-alias-model"
+	now := time.Now()
+	sub := &Auth{
+		ID: "alias-sub", Provider: "alias-provider", Status: StatusActive,
+		Attributes: map[string]string{AttributeAuthKind: AuthKindOAuth},
+		ModelStates: map[string]*ModelState{model: {
+			Status: StatusError, Unavailable: true, NextRetryAfter: now.Add(time.Hour),
+		}},
+	}
+	paid := &Auth{
+		ID: "alias-paid", Provider: "alias-provider", Status: StatusActive,
+		Attributes: map[string]string{AttributeAuthKind: AuthKindAPIKey, "priority": "-1"},
+	}
+	candidates := []*Auth{paid, sub}
+
+	ctx := context.WithValue(context.Background(), prevalidatedAuthCandidatesKey{}, true)
+	ctx = withSessionAffinityTransientAuthIDs(ctx, map[string]struct{}{paid.ID: {}})
+	available, errAvailable := getSelectorAvailableAuthsAcrossPriorities(ctx, candidates, "alias-provider", model, now)
+	if errAvailable != nil {
+		t.Fatalf("available: %v", errAvailable)
+	}
+	if kept := preferSubscriptions(available); len(kept) != 1 || kept[0].ID != sub.ID {
+		t.Fatalf("preferSubscriptions kept %v, want only the subscription", kept)
+	}
+
+	for _, rebindOn := range []string{SessionAffinityRebindOnAny, SessionAffinityRebindOnQuota} {
+		affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{TTL: time.Hour, RebindOn: rebindOn})
+		if affinity.shouldPreserveBindingWhenUnavailable(ctx, candidates, model, cliproxyexecutor.Options{}, paid.ID, now) {
+			t.Errorf("%s: paid binding preserved although preferSubscriptions routes to the subscription", rebindOn)
+		}
+		affinity.Stop()
+	}
+}
+
+// Rebind-on any must never keep a binding that rebind-on quota would drop: an
+// Antigravity credential whose late variant is out of quota is blocked for this
+// request even though the route model itself carries no cooldown.
+func TestSessionAffinityAnyIsNeverStickierThanQuota(t *testing.T) {
+	const (
+		provider   = "antigravity"
+		routeModel = "gemini-4-hydrogen-xhigh"
+		targetHigh = "gemini-4-hydrogen-high"
+	)
+	highThinkingBody := []byte(`{"contents":[{"role":"user","parts":[{"text":"hello"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}`)
+	for _, rebindOn := range []string{SessionAffinityRebindOnAny, SessionAffinityRebindOnQuota} {
+		t.Run(rebindOn, func(t *testing.T) {
+			manager, affinity, authA, _ := setupAntigravityLateVariantAffinityFixture(t, rebindOn)
+			ctx := context.Background()
+			retryAfter := 155 * time.Hour
+			attemptCtx := manager.newUpstreamAttemptContext(ctx)
+			cliproxyexecutor.SetUpstreamAttemptModel(attemptCtx, targetHigh)
+			manager.MarkResult(attemptCtx, Result{
+				AuthID: authA.ID, Provider: provider, Model: routeModel, RouteModel: routeModel,
+				RetryAfter: &retryAfter,
+				Error:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: "QUOTA_EXHAUSTED"},
+			})
+			currentA, ok := manager.GetByID(authA.ID)
+			if !ok {
+				t.Fatalf("GetByID(%s) missing", authA.ID)
+			}
+			opts := cliproxyexecutor.Options{
+				Headers:         http.Header{"Session-Id": []string{"ag-any-vs-quota"}},
+				OriginalRequest: highThinkingBody,
+			}
+			transient := manager.transientlyUnavailableSessionAffinityAuthIDs(ctx, affinity, []*Auth{currentA}, routeModel, opts, time.Now())
+			if _, kept := transient[authA.ID]; kept {
+				t.Fatalf("late variant out of quota counted as transiently out")
+			}
+			if affinity.shouldPreserveBindingWhenUnavailable(ctx, []*Auth{currentA}, routeModel, opts, authA.ID, time.Now()) {
+				t.Fatalf("direct shouldPreserveBindingWhenUnavailable() = true for a quota-exhausted late variant")
+			}
+		})
+	}
+}

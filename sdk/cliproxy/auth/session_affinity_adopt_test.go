@@ -137,3 +137,21 @@ func TestSessionAffinityAdoptBindingsUsesReplacementModelProtection(t *testing.T
 		t.Fatal("adopted cache does not use the replacement's rebind-never models")
 	}
 }
+
+// A replacement that is already stopped must not take previous's bindings: its
+// Stop has run, so nothing would ever stop the adopted cache's cleanup loop.
+func TestSessionAffinityStoppedReplacementRefusesAdoption(t *testing.T) {
+	previous := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{TTL: time.Hour})
+	replacement := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{TTL: time.Hour})
+	replacement.Stop()
+	if replacement.AdoptBindings(previous) {
+		t.Fatalf("stopped replacement adopted the bindings")
+	}
+	if got := previous.lifecycle.Load(); got != selectorActive {
+		t.Fatalf("previous lifecycle = %d, want active", got)
+	}
+	previous.Stop()
+	if got := previous.lifecycle.Load(); got != selectorStopped {
+		t.Fatalf("previous lifecycle after Stop = %d, want stopped", got)
+	}
+}
