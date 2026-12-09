@@ -714,8 +714,9 @@ func (s *Server) chatCompletionsHandler(openaiHandler *openai.OpenAIAPIHandler) 
 					return
 				}
 				if _, authenticated := c.Get("accessProvider"); authenticated && devinbridge.IsSWELowChatRequest(rawJSON) && s.devinBridgeHandler.CanServeFreeChat(c.Request.Context()) {
-					s.devinBridgeHandler.ChatCompletions(c, rawJSON)
-					return
+					if s.devinBridgeHandler.TrySWELowChatCompletions(c, rawJSON) {
+						return
+					}
 				}
 				c.Request.Body = io.NopCloser(bytes.NewReader(rawJSON))
 			} else {

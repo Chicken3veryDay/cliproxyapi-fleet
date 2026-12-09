@@ -113,7 +113,8 @@ func (h *Handler) HandlesChatModel(model string) bool {
 }
 
 // CanServeFreeChat reports whether the bridge is enabled in FreeOnly mode,
-// not halted, and currently has at least one open org with a free slot.
+// not halted, does not have an expired/unavailable webapp token, and currently
+// has at least one open org with a free slot.
 func (h *Handler) CanServeFreeChat(ctx context.Context) bool {
 	h.mu.Lock()
 	enabled, b := h.enabled, h.bridge
@@ -122,6 +123,9 @@ func (h *Handler) CanServeFreeChat(ctx context.Context) bool {
 		return false
 	}
 	if b.haltedError() != nil {
+		return false
+	}
+	if status, _, _ := b.webapp.get(); status == webappStatusExpired || status == webappStatusUnavailable {
 		return false
 	}
 	_, ok := b.pickOrg(ctx)
@@ -174,7 +178,23 @@ func (h *Handler) ChatCompletions(c *gin.Context, rawJSON []byte) {
 		writeOpenAIError(c, newAPIError(http.StatusNotFound, "devin-free chat bridge requires devin-bridge.free-only"))
 		return
 	}
-	h.serveChatCompletions(c, b, rawJSON)
+	h.serveChatCompletions(c, b, rawJSON, false)
+}
+
+// TrySWELowChatCompletions attempts to serve an auto-rerouted SWE 2.1 low
+// request through devin-free. It returns false (writing no headers or body)
+// whenever the bridge cannot accept the request or fails before creating a
+// Free session, allowing the caller to fall through cleanly to the standard
+// SWE 2.1 handler with the original request body.
+func (h *Handler) TrySWELowChatCompletions(c *gin.Context, rawJSON []byte) bool {
+	h.mu.Lock()
+	enabled, b := h.enabled, h.bridge
+	h.mu.Unlock()
+	_, authenticated := c.Get("accessProvider")
+	if !authenticated || !enabled || b == nil || !b.cfg().FreeOnly {
+		return false
+	}
+	return h.serveChatCompletions(c, b, rawJSON, true)
 }
 
 func (h *Handler) chatCompletionsRoute(c *gin.Context, b *Bridge) {
@@ -187,7 +207,7 @@ func (h *Handler) chatCompletionsRoute(c *gin.Context, b *Bridge) {
 		writeOpenAIError(c, errRead)
 		return
 	}
-	h.serveChatCompletions(c, b, rawJSON)
+	h.serveChatCompletions(c, b, rawJSON, false)
 }
 
 func readChatBody(c *gin.Context) ([]byte, *apiError) {
@@ -207,11 +227,14 @@ func readChatBody(c *gin.Context) ([]byte, *apiError) {
 	return data, nil
 }
 
-func (h *Handler) serveChatCompletions(c *gin.Context, b *Bridge, rawJSON []byte) {
+func (h *Handler) serveChatCompletions(c *gin.Context, b *Bridge, rawJSON []byte, fallbackOnPreCreateError bool) bool {
 	req := ojson.ParseBytes(rawJSON)
 	if !req.IsObject() {
+		if fallbackOnPreCreateError {
+			return false
+		}
 		writeOpenAIError(c, newAPIError(http.StatusBadRequest, "body must be a JSON object"))
-		return
+		return true
 	}
 	model := strings.TrimSpace(req.Get("model").String())
 	if model == "" {
@@ -219,8 +242,11 @@ func (h *Handler) serveChatCompletions(c *gin.Context, b *Bridge, rawJSON []byte
 	}
 	sweLowReroute := !IsChatModel(model) && isSWELowRequest(req)
 	if !IsChatModel(model) && !sweLowReroute {
+		if fallbackOnPreCreateError {
+			return false
+		}
 		writeOpenAIError(c, newAPIError(http.StatusBadRequest, fmt.Sprintf("unsupported model %q for devin-free chat bridge", model)))
-		return
+		return true
 	}
 	if sweLowReroute {
 		model = freeModelID
@@ -232,8 +258,11 @@ func (h *Handler) serveChatCompletions(c *gin.Context, b *Bridge, rawJSON []byte
 		reqEffort = freeReasoningEffort
 	}
 	if reqEffort != "" && !reasoningEfforts[reqEffort] {
+		if fallbackOnPreCreateError {
+			return false
+		}
 		writeOpenAIError(c, newAPIError(http.StatusBadRequest, "reasoning_effort must be one of minimal, low, medium, high, xhigh, max"))
-		return
+		return true
 	}
 	orgName := strings.TrimSpace(req.Get("org").String())
 	resumeSessionID := strings.TrimSpace(req.Get("session_id").String())
@@ -244,20 +273,29 @@ func (h *Handler) serveChatCompletions(c *gin.Context, b *Bridge, rawJSON []byte
 
 	msgsRes := req.Get("messages")
 	if !msgsRes.Exists() || !msgsRes.IsArray() || len(msgsRes.Array()) == 0 {
+		if fallbackOnPreCreateError {
+			return false
+		}
 		writeOpenAIError(c, newAPIError(http.StatusBadRequest, "messages must be a non-empty array"))
-		return
+		return true
 	}
 	toolsRes := req.Get("tools")
 	toolMode, _ := parseChatToolChoice(req.Get("tool_choice"))
 	hasTools := toolsRes.Exists() && toolsRes.IsArray() && len(toolsRes.Array()) > 0 && toolMode != "none"
 	prompt, latest, errPrompt := buildChatPrompt(msgsRes.Array(), toolsRes, req.Get("tool_choice"))
 	if errPrompt != nil {
+		if fallbackOnPreCreateError {
+			return false
+		}
 		writeOpenAIError(c, errPrompt)
-		return
+		return true
 	}
 	if strings.TrimSpace(prompt) == "" {
+		if fallbackOnPreCreateError {
+			return false
+		}
 		writeOpenAIError(c, newAPIError(http.StatusBadRequest, "empty prompt"))
-		return
+		return true
 	}
 
 	cid := "chatcmpl-" + randHex(12)
@@ -284,6 +322,7 @@ func (h *Handler) serveChatCompletions(c *gin.Context, b *Bridge, rawJSON []byte
 	var onDelta func(string)
 	var onKeepAlive func()
 	var onReady func(sessionID, effEffort string, downgraded bool, notice string)
+	sessionReady := false
 	if stream {
 		sse = newChatSSEWriter(c.Writer, cid, created, model)
 		if !hasTools {
@@ -291,11 +330,15 @@ func (h *Handler) serveChatCompletions(c *gin.Context, b *Bridge, rawJSON []byte
 		}
 		onKeepAlive = sse.sendKeepAlive
 		onReady = func(sessionID, effEffort string, downgraded bool, notice string) {
+			sessionReady = true
 			setDevinHeaders(sessionID, effEffort, downgraded, notice)
 			sse.start()
 		}
 	} else {
-		onReady = setDevinHeaders
+		onReady = func(sessionID, effEffort string, downgraded bool, notice string) {
+			sessionReady = true
+			setDevinHeaders(sessionID, effEffort, downgraded, notice)
+		}
 	}
 
 	res, apiErr := b.runChatTurn(c.Request.Context(), chatTurnInput{
@@ -312,12 +355,15 @@ func (h *Handler) serveChatCompletions(c *gin.Context, b *Bridge, rawJSON []byte
 		OnKeepAlive:     onKeepAlive,
 	})
 	if apiErr != nil {
+		if fallbackOnPreCreateError && !sessionReady {
+			return false
+		}
 		if sse != nil && sse.started {
 			sse.fail(apiErr)
-			return
+			return true
 		}
 		writeOpenAIError(c, apiErr)
-		return
+		return true
 	}
 
 	if stream {
@@ -334,12 +380,13 @@ func (h *Handler) serveChatCompletions(c *gin.Context, b *Bridge, rawJSON []byte
 			usage = &chatUsage{Prompt: res.PromptTokens, Completion: res.CompletionTokens}
 		}
 		sse.finish(res.FinishReason, usage)
-		return
+		return true
 	}
 
 	setDevinHeaders(res.SessionID, res.EffectiveEffort, res.ReasoningDowngraded, res.Notice)
 	doc := buildChatCompletionJSON(cid, created, model, res)
 	c.Data(http.StatusOK, "application/json", doc.Bytes())
+	return true
 }
 
 type chatTurnInput struct {

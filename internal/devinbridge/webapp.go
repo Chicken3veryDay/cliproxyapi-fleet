@@ -507,17 +507,34 @@ const (
 )
 
 // checkSessionExists asks the org's session API once whether org has session id,
-// distinguishing confirmed absence (404/410) from lookup failures (5xx, 429, network).
+// distinguishing confirmed absence (404/410, or Devin v3's 403 Forbidden/Unauthorized
+// for unknown session IDs) from lookup failures (5xx, 429, 401, network).
 func (b *Bridge) checkSessionExists(ctx context.Context, org config.DevinBridgeOrg, id string) (sessionExistsState, string) {
 	resp := b.getOrgSession(ctx, org, id, 1)
 	switch {
 	case resp.ok():
 		return sessionExistsYes, ""
-	case resp.Err == nil && (resp.Status == http.StatusNotFound || resp.Status == http.StatusGone):
+	case resp.Err == nil && (resp.Status == http.StatusNotFound || resp.Status == http.StatusGone || isV3MissingSession(org, resp)):
 		return sessionExistsMissing, ""
 	default:
 		return sessionExistsUnknown, resp.detail()
 	}
+}
+
+// isV3MissingSession reports whether a v3 GET /v3/organizations/{org}/sessions/{id}
+// response matches Devin v3's live unknown-session response (HTTP 403 with
+// detail "Unauthorized", returned for nonexistent session IDs to avoid leaking
+// cross-org existence).
+func isV3MissingSession(org config.DevinBridgeOrg, resp upstreamResponse) bool {
+	if !isSessionToken(org.APIKey) || resp.Status != http.StatusForbidden {
+		return false
+	}
+	parsed := ojson.ParseBytes(resp.Body)
+	if !parsed.IsObject() {
+		return false
+	}
+	detail := strings.TrimSpace(parsed.Get("detail").String())
+	return strings.EqualFold(detail, "unauthorized")
 }
 
 // sessionExists asks the org's session API once whether org has session id.
