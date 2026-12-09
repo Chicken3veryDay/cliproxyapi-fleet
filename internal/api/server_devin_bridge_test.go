@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	proxyconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -341,20 +343,33 @@ func TestDevinBridgeSWELowAutoRerouteAndFallthrough(t *testing.T) {
 		t.Fatalf("creates=%d want 4", createsAfterLow)
 	}
 
-	// 2. SWE 2.1 high/max/unspecified must NOT reroute to devin-free.
-	for _, payload := range []string{
-		`{"model":"devin/swe-2-1","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}`,
-		`{"model":"devin/swe-2-1","reasoning_effort":"max","messages":[{"role":"user","content":"hi"}]}`,
-		`{"model":"devin/swe-2-1(high)","messages":[{"role":"user","content":"hi"}]}`,
-		`{"model":"devin/swe-2-1","messages":[{"role":"user","content":"hi"}]}`,
-	} {
-		rec := doChat(srv, payload)
+	assertFellThrough := func(label string, rec *httptest.ResponseRecorder, wantModel string) {
+		t.Helper()
+		for k := range rec.Header() {
+			if strings.HasPrefix(strings.ToLower(k), "x-devin-") {
+				t.Fatalf("%s: unexpected bridge header %s=%q", label, k, rec.Header().Get(k))
+			}
+		}
 		if rec.Code == http.StatusOK && ojson.GetBytes(rec.Body.Bytes(), "model").String() == "devin-free" {
-			t.Fatalf("non-low SWE payload %s unexpectedly rerouted to devin-free", payload)
+			t.Fatalf("%s: unexpectedly served by devin-free", label)
 		}
-		if rec.Header().Get("X-Devin-Model-Label") != "" {
-			t.Fatalf("non-low SWE payload %s set X-Devin-Model-Label", payload)
+		if !strings.Contains(rec.Body.String(), wantModel) {
+			t.Fatalf("%s: standard handler did not receive original body (missing %q): status=%d body=%s", label, wantModel, rec.Code, rec.Body.String())
 		}
+	}
+
+	// 2. SWE 2.1 high/max/unspecified must NOT reroute to devin-free.
+	for _, tc := range []struct {
+		payload   string
+		wantModel string
+	}{
+		{`{"model":"devin/swe-2-1","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}`, "devin/swe-2-1"},
+		{`{"model":"devin/swe-2-1","reasoning_effort":"max","messages":[{"role":"user","content":"hi"}]}`, "devin/swe-2-1"},
+		{`{"model":"devin/swe-2-1(high)","messages":[{"role":"user","content":"hi"}]}`, "devin/swe-2-1"},
+		{`{"model":"devin/swe-2-1","messages":[{"role":"user","content":"hi"}]}`, "devin/swe-2-1"},
+	} {
+		rec := doChat(srv, tc.payload)
+		assertFellThrough("non-low "+tc.payload, rec, tc.wantModel)
 	}
 	if creates != createsAfterLow {
 		t.Fatalf("non-low SWE requests triggered %d bridge creates, want 0", creates-createsAfterLow)
@@ -363,9 +378,7 @@ func TestDevinBridgeSWELowAutoRerouteAndFallthrough(t *testing.T) {
 	// 3a. Bridge full (2/2 Free slots in use) -> SWE 2.1 low falls through to standard handler.
 	freeActive = 2
 	recFull := doChat(srv, `{"model":"devin/swe-2-1","reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`)
-	if recFull.Header().Get("X-Devin-Model-Label") != "" {
-		t.Fatalf("full bridge should fall through, got X-Devin-Model-Label=%q", recFull.Header().Get("X-Devin-Model-Label"))
-	}
+	assertFellThrough("full-bridge", recFull, "devin/swe-2-1")
 	freeActive = 0
 
 	// 3b. Bridge halted -> SWE 2.1 low falls through to standard handler.
@@ -373,9 +386,7 @@ func TestDevinBridgeSWELowAutoRerouteAndFallthrough(t *testing.T) {
 	haltReq.Header.Set("Authorization", "Bearer test-key")
 	srv.engine.ServeHTTP(httptest.NewRecorder(), haltReq)
 	recHalted := doChat(srv, `{"model":"devin/swe-2-1","reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`)
-	if recHalted.Header().Get("X-Devin-Model-Label") != "" {
-		t.Fatalf("halted bridge should fall through, got X-Devin-Model-Label=%q", recHalted.Header().Get("X-Devin-Model-Label"))
-	}
+	assertFellThrough("halted-bridge", recHalted, "devin/swe-2-1")
 
 	// 3c. Bridge disabled or free-only:false -> SWE 2.1 low falls through.
 	for _, tc := range []struct {
@@ -388,13 +399,195 @@ func TestDevinBridgeSWELowAutoRerouteAndFallthrough(t *testing.T) {
 	} {
 		s := newServer(tc.enabled, tc.freeOnly)
 		rec := doChat(s, `{"model":"devin/swe-2-1","reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`)
-		if rec.Header().Get("X-Devin-Model-Label") != "" {
-			t.Fatalf("%s: should fall through, got X-Devin-Model-Label=%q", tc.name, rec.Header().Get("X-Devin-Model-Label"))
-		}
+		assertFellThrough(tc.name, rec, "devin/swe-2-1")
 	}
 	if creates != createsAfterLow {
 		t.Fatalf("fallthrough cases triggered %d bridge creates, want 0", creates-createsAfterLow)
 	}
+}
+
+func TestDevinBridgeSWELowPreCreateFallthrough(t *testing.T) {
+	// r4-M1 regressions:
+	// P1: open Free slot + missing webapp token -> SWE 2.1 low falls through cleanly
+	//     to standard handler (non-streaming and streaming), while direct devin-free
+	//     still returns the bridge's own 503 error.
+	// P2: two concurrent SWE 2.1 low requests with 1 Free slot and slow webapp POST
+	//     -> one succeeds on devin-free, the other falls through to standard handler
+	//     with original body intact and no X-Devin-* headers.
+	assertFellThrough := func(label string, rec *httptest.ResponseRecorder, wantModel string) {
+		t.Helper()
+		for k := range rec.Header() {
+			if strings.HasPrefix(strings.ToLower(k), "x-devin-") {
+				t.Fatalf("%s: unexpected bridge header %s=%q", label, k, rec.Header().Get(k))
+			}
+		}
+		if rec.Code == http.StatusOK && ojson.GetBytes(rec.Body.Bytes(), "model").String() == "devin-free" {
+			t.Fatalf("%s: unexpectedly served by devin-free", label)
+		}
+		if !strings.Contains(rec.Body.String(), wantModel) {
+			t.Fatalf("%s: standard handler did not receive original body (missing %q): status=%d body=%s", label, wantModel, rec.Code, rec.Body.String())
+		}
+	}
+
+	t.Run("P1_missing_webapp_token", func(t *testing.T) {
+		var posts int
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/toggleable-agent-versions":
+				_, _ = w.Write([]byte(`{"free_for_teams_eligible":true,"free_for_teams_active":0,"free_for_teams_limit":2,"free_for_teams_slot_devin_ids":[]}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/api/sessions":
+				posts++
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"detail":"unauthorized"}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"detail":"not found"}`))
+			}
+		}))
+		defer upstream.Close()
+
+		srv := newTestServerWithConfig(t, &proxyconfig.Config{
+			SDKConfig: sdkconfig.SDKConfig{APIKeys: []string{"test-key"}},
+			DevinBridge: proxyconfig.DevinBridgeConfig{
+				Enabled:         true,
+				FreeOnly:        true,
+				BaseURL:         upstream.URL,
+				WebappBaseURL:   upstream.URL,
+				WebappToken:     "",
+				LocalStorageDir: t.TempDir(),
+				CDPURL:          "none",
+				WebappUserAgent: "test-agent",
+				Orgs:            []proxyconfig.DevinBridgeOrg{{Name: "org-a", OrgID: "org-aaa", APIKey: "devin-session-token$test-a"}},
+			},
+		})
+		t.Cleanup(srv.devinBridgeHandler.Close)
+
+		for _, payload := range []string{
+			`{"model":"devin/swe-2-1","reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`,
+			`{"model":"devin/swe-2-1","reasoning_effort":"low","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+		} {
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+			req.Header.Set("Authorization", "Bearer test-key")
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			srv.engine.ServeHTTP(rec, req)
+			assertFellThrough("P1 "+payload, rec, "devin/swe-2-1")
+		}
+
+		// Direct model:"devin-free" still receives the bridge's own 503 error.
+		directReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"devin-free","messages":[{"role":"user","content":"hi"}]}`))
+		directReq.Header.Set("Authorization", "Bearer test-key")
+		directReq.Header.Set("Content-Type", "application/json")
+		directRec := httptest.NewRecorder()
+		srv.engine.ServeHTTP(directRec, directReq)
+		if directRec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("direct devin-free status=%d, want 503; body=%s", directRec.Code, directRec.Body.String())
+		}
+		if posts != 0 {
+			t.Fatalf("webapp POST count=%d, want 0", posts)
+		}
+	})
+
+	t.Run("P2_concurrent_single_slot_race", func(t *testing.T) {
+		var mu sync.Mutex
+		freeActive := 0
+		posts := 0
+		postStarted := make(chan struct{})
+		releasePost := make(chan struct{})
+		var startOnce sync.Once
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/toggleable-agent-versions":
+				mu.Lock()
+				active := freeActive
+				mu.Unlock()
+				_, _ = w.Write([]byte(`{"free_for_teams_eligible":true,"free_for_teams_active":` + string(rune('0'+active)) + `,"free_for_teams_limit":1,"free_for_teams_slot_devin_ids":[]}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/api/sessions":
+				mu.Lock()
+				posts++
+				freeActive = 1
+				mu.Unlock()
+				startOnce.Do(func() { close(postStarted) })
+				select {
+				case <-releasePost:
+				case <-time.After(5 * time.Second):
+				}
+				body := ojson.ParseBytes(mustReadAll(t, r))
+				id := body.Get("devin_id").String()
+				_, _ = w.Write([]byte(`{"devin_id":"` + id + `","is_new_session":true}`))
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/messages"):
+				_, _ = w.Write([]byte(`{"items":[{"source":"user","message":"hi"},{"source":"devin","message":"winner reply"}]}`))
+			case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/v3/organizations/org-aaa/sessions/"):
+				mu.Lock()
+				freeActive = 0
+				mu.Unlock()
+				_, _ = w.Write([]byte(`{"status":"terminated"}`))
+			case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/v3/organizations/org-aaa/sessions/"):
+				_, _ = w.Write([]byte(`{"session_id":"abc","status":"running","status_detail":"waiting_for_user"}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"detail":"not found"}`))
+			}
+		}))
+		defer upstream.Close()
+
+		srv := newTestServerWithConfig(t, &proxyconfig.Config{
+			SDKConfig: sdkconfig.SDKConfig{APIKeys: []string{"test-key"}},
+			DevinBridge: proxyconfig.DevinBridgeConfig{
+				Enabled:           true,
+				FreeOnly:          true,
+				MaxSessionsPerOrg: 1,
+				BaseURL:           upstream.URL,
+				WebappBaseURL:     upstream.URL,
+				WebappToken:       "auth1_p2_race_test_token_1234567890",
+				CDPURL:            "none",
+				WebappUserAgent:   "test-agent",
+				Orgs:              []proxyconfig.DevinBridgeOrg{{Name: "org-a", OrgID: "org-aaa", APIKey: "devin-session-token$test-a"}},
+			},
+		})
+		t.Cleanup(srv.devinBridgeHandler.Close)
+
+		payload := `{"model":"devin/swe-2-1","reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`
+		doReq := func() *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+			req.Header.Set("Authorization", "Bearer test-key")
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			srv.engine.ServeHTTP(rec, req)
+			return rec
+		}
+
+		rec1Ch := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			rec1Ch <- doReq()
+		}()
+
+		select {
+		case <-postStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for first SWE low request to start webapp POST")
+		}
+
+		// Second concurrent request arrives while the single Free slot is held in-flight.
+		rec2 := doReq()
+		close(releasePost)
+		rec1 := <-rec1Ch
+
+		if rec1.Code != http.StatusOK || ojson.GetBytes(rec1.Body.Bytes(), "model").String() != "devin-free" {
+			t.Fatalf("req1 status=%d model=%q, want 200 devin-free; body=%s", rec1.Code, ojson.GetBytes(rec1.Body.Bytes(), "model").String(), rec1.Body.String())
+		}
+		assertFellThrough("P2_second_concurrent_req", rec2, "devin/swe-2-1")
+
+		mu.Lock()
+		gotPosts := posts
+		mu.Unlock()
+		if gotPosts != 1 {
+			t.Fatalf("webapp POST count=%d, want 1", gotPosts)
+		}
+	})
 }
 
 func mustReadAll(t *testing.T, r *http.Request) []byte {
