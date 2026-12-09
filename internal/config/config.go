@@ -61,6 +61,9 @@ type Config struct {
 	// ConcurrencyQueue configures the adaptive per-upstream concurrency queue.
 	ConcurrencyQueue ConcurrencyQueueConfig `yaml:"concurrency-queue,omitempty" json:"concurrency-queue,omitempty"`
 
+	// DevinBridge exposes Devin sessions across several Devin orgs under /v1/devin.
+	DevinBridge DevinBridgeConfig `yaml:"devin-bridge,omitempty" json:"devin-bridge,omitempty"`
+
 	// RemoteManagement nests management-related options under 'remote-management'.
 	RemoteManagement RemoteManagement `yaml:"remote-management" json:"-"`
 

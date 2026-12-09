@@ -182,6 +182,59 @@ access:
 #     max-details: 10000
 #     max-string-bytes: 256
 #     staging-retention: 1m
+#
+#   # Adaptive concurrency queue (on by default; every key below is optional).
+#   # Each upstream pool (one credential, or one credential and model with per-model)
+#   # keeps at most `limit` calls in flight. Extra calls wait in a queue that is fair
+#   # across client sessions (round-robin) and FIFO within a session; a client that
+#   # disconnects while queued leaves the queue at once, and a stream holds its slot
+#   # until it ends.
+#   # The limit adapts: an upstream concurrency refusal ("concurrent limit",
+#   # "maximum number of concurrent", "too many concurrent", "concurrent connections
+#   # has exceeded"; per-minute/per-hour budgets are not concurrency) lowers it below
+#   # the in-flight count that
+#   # was refused, and the refused call is re-queued and retried inside the proxy, so
+#   # the client never sees it. After a full window of successes under load (as many
+#   # as the current limit) the limit probes up by one, but not within probe-backoff
+#   # of the last decrease (doubling on each failed probe, up to max-probe-backoff).
+#   # Refusals that state a wait of 5 minutes or more are rate-limit windows, not
+#   # concurrency, and still fail fast. Learned limits survive restarts in state-file.
+#   # Status: GET /v1/concurrency (client API key) lists limit, in_flight and queued
+#   # per pool; limit changes are logged as "concurrency queue: limit changed".
+#   concurrency-queue:
+#     enabled: true
+#     initial-limit: 16        # starting limit of a pool with no learned value
+#     min-limit: 1
+#     max-limit: 64
+#     probe-backoff: 30s
+#     max-probe-backoff: 10m
+#     max-requeue-wait: 5m     # after this, a concurrency refusal reaches the client
+#     state-file: ""           # default: concurrency-limits.json next to this config
+#     providers:               # per-provider overrides (provider name as in logs)
+#       devin:
+#         shared-pool: devin-user   # one pool for every login of a user that is limited per user
+#         per-model: false          # true when the upstream limits each model separately
+#       openai-compatible-gemini-web:
+#         shared-pool: gemini-web-ip   # limited per outgoing IP; also joins hubs whose credential IDs differ
+#         max-limit: 8
+#       claude:
+#         enabled: false
+#     # Two proxies that share accounts: one serves its queue to the other.
+#     # On the coordinator (the proxy that owns the shared queues; pick the one
+#     # that is always on). Keep the listener on loopback and reach it from the
+#     # peer through an ssh -L forward, or bind a private address:
+#     serve:
+#       listen: "127.0.0.1:20140"      # dedicated listener, lease endpoints only
+#       keys: ["<shared peer key>"]
+#       lease-ttl: 60s                 # a peer's slot is freed if not renewed
+#     # On the peer: take every slot from the coordinator; when it cannot be
+#     # reached, use the local queue at once and retry the coordinator after 15s.
+#     coordinator:
+#       url: "http://127.0.0.1:20140"  # e.g. ssh -N -L 127.0.0.1:20140:127.0.0.1:20140 coordinator-host
+#       key: "<shared peer key>"
+#       holder: "rog-strix"            # default: hostname
+#       providers: []                  # empty: every provider
+#       connect-timeout: 2s
 
 # Routing strategy for selecting credentials when multiple match.
 routing:
@@ -288,59 +341,6 @@ routing:
     # Cooldown duration in seconds for transient upstream errors (408/500/502/503/504/520-526).
     # Set to 0 to keep the legacy 60-second cooldown; set to -1 to disable transient error cooldowns.
     transient-error-cooldown-seconds: 0
-
-# Adaptive concurrency queue (on by default; every key below is optional).
-# Each upstream pool (one credential, or one credential and model with per-model)
-# keeps at most `limit` calls in flight. Extra calls wait in a queue that is fair
-# across client sessions (round-robin) and FIFO within a session; a client that
-# disconnects while queued leaves the queue at once, and a stream holds its slot
-# until it ends.
-# The limit adapts: an upstream concurrency refusal ("concurrent limit",
-# "maximum number of concurrent", "too many concurrent", "concurrent connections
-# has exceeded"; per-minute/per-hour budgets are not concurrency) lowers it below
-# the in-flight count that
-# was refused, and the refused call is re-queued and retried inside the proxy, so
-# the client never sees it. After a full window of successes under load (as many
-# as the current limit) the limit probes up by one, but not within probe-backoff
-# of the last decrease (doubling on each failed probe, up to max-probe-backoff).
-# Refusals that state a wait of 5 minutes or more are rate-limit windows, not
-# concurrency, and still fail fast. Learned limits survive restarts in state-file.
-# Status: GET /v1/concurrency (client API key) lists limit, in_flight and queued
-# per pool; limit changes are logged as "concurrency queue: limit changed".
-# concurrency-queue:
-#   enabled: true
-#   initial-limit: 16        # starting limit of a pool with no learned value
-#   min-limit: 1
-#   max-limit: 64
-#   probe-backoff: 30s
-#   max-probe-backoff: 10m
-#   max-requeue-wait: 5m     # after this, a concurrency refusal reaches the client
-#   state-file: ""           # default: concurrency-limits.json next to this config
-#   providers:               # per-provider overrides (provider name as in logs)
-#     devin:
-#       shared-pool: devin-user   # one pool for every login of a user that is limited per user
-#       per-model: false          # true when the upstream limits each model separately
-#     openai-compatible-gemini-web:
-#       shared-pool: gemini-web-ip   # limited per outgoing IP; also joins hubs whose credential IDs differ
-#       max-limit: 8
-#     claude:
-#       enabled: false
-#   # Two proxies that share accounts: one serves its queue to the other.
-#   # On the coordinator (the proxy that owns the shared queues; pick the one
-#   # that is always on). Keep the listener on loopback and reach it from the
-#   # peer through an ssh -L forward, or bind a private address:
-#   serve:
-#     listen: "127.0.0.1:20140"      # dedicated listener, lease endpoints only
-#     keys: ["<shared peer key>"]
-#     lease-ttl: 60s                 # a peer's slot is freed if not renewed
-#   # On the peer: take every slot from the coordinator; when it cannot be
-#   # reached, use the local queue at once and retry the coordinator after 15s.
-#   coordinator:
-#     url: "http://127.0.0.1:20140"  # e.g. ssh -N -L 127.0.0.1:20140:127.0.0.1:20140 coordinator-host
-#     key: "<shared peer key>"
-#     holder: "rog-strix"            # default: hostname
-#     providers: []                  # empty: every provider
-#     connect-timeout: 2s
 
 # Shared request/response behavior.
 requests:
@@ -715,6 +715,41 @@ upstream:
     # When true, inject the native x_search tool when the request does not declare it.
     # The injected tool is also added to tool_choice.allowed_tools when applicable.
     inject-x-search: false
+
+  # Devin bridge: create, message, poll and terminate Devin sessions across several
+  # Devin orgs under /v1/devin (client API key required, like every /v1 route).
+  # Sessions are created through the webapp endpoint, so they are recorded as started
+  # from the browser; messages, status, listing and termination use the v1 API with
+  # each org's key. Each org holds at most max-sessions-per-org sessions at once;
+  # working and blocked (waiting for input) sessions both take a slot. When every org
+  # is full, POST /v1/devin/sessions returns 429, or queues with "queue": true.
+  # The bridge refuses every request when access.api-keys is empty, rejects malformed
+  # create requests before they reach Devin, and only sends keys over https.
+  # The queue, the session-to-org map, a token refreshed from Chrome and the learned
+  # User-Agent are kept in state-file.
+  # devin-bridge:
+  #   enabled: true
+  #   free-only: true                 # enforce Free (powered by SWE 2.1) mode only; reject billed modes
+  #   webapp-token: "auth1_..."       # localStorage auth1_session of app.devin.ai; optional
+  #                                   # when Chrome runs with --remote-debugging-port or
+  #                                   # local-storage-dir is set: the bridge renews it automatically
+  #   cdp-url: "http://localhost:29229"  # Chrome DevTools endpoint (or "none" to use local-storage-dir only)
+  #   local-storage-dir: ""           # Chromium/Helium Local Storage leveldb dir for unattended refresh
+  #   webapp-user-agent: ""           # default: that Chrome's User-Agent, else one built
+  #                                   # from the current Chrome stable release (re-read daily)
+  #   proxy-url: ""                   # default: requests.proxy-url; "direct" bypasses it
+  #   max-sessions-per-org: 2
+  #   max-ticket-attempts: 5          # a queued create fails after this many attempts
+  #   max-queued: 50                  # more queued tickets than this get 429
+  #   max-ticket-age: 24h             # a ticket still waiting after this fails; -1s waits forever
+  #   max-creates-per-hour: 30        # creates sent to Devin in any rolling hour; -1 disables
+  #   failed-ticket-ttl: 24h          # failed tickets are dropped after this; -1s keeps them
+  #   state-file: ""                  # default: devin-bridge.json next to this config
+  #   orgs:
+  #     - name: "my-org"              # org slug, as in app.devin.ai/org/<name>
+  #       org-id: "org-..."
+  #       api-key: "apk_user_..."
+  #       # max-sessions: 2           # per-org override
 
 # API-key upstreams are separate from access.api-keys (client authentication).
 # Each provider contains named groups: one base-url, shared settings, and a keys list.

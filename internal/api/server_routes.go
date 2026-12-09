@@ -1,17 +1,20 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	managementHandlers "github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/management"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/middleware"
@@ -22,6 +25,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/client/musecode"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/devinbridge"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -64,6 +68,7 @@ func (s *Server) setupRoutes() {
 	s.codexLiveHandler = codexlive.NewHandler(s.handlers.AuthManager, s.cfg)
 	s.museCodeHandler = musecode.NewHandler(s.handlers.AuthManager, s.cfg)
 	s.museCodeHandler.SetModelListHooks(s.loadMuseCodeHomeModels, s.writeModelListResponse)
+	s.devinBridgeHandler = devinbridge.NewHandler(s.cfg, filepath.Join(filepath.Dir(s.configFilePath), "devin-bridge.json"), devinbridge.Options{})
 
 	// OpenAI compatible API routes
 	v1 := s.engine.Group("/v1")
@@ -76,7 +81,7 @@ func (s *Server) setupRoutes() {
 			s.unifiedModelsHandler(openaiHandlers, claudeCodeHandlers)(c)
 		})
 		v1.POST("/decisions", openaiHandlers.Decisions)
-		v1.POST("/chat/completions", openaiHandlers.ChatCompletions)
+		v1.POST("/chat/completions", s.chatCompletionsHandler(openaiHandlers))
 		v1.POST("/completions", openaiHandlers.Completions)
 		v1.POST("/images/generations", openaiHandlers.ImagesGenerations)
 		v1.POST("/images/edits", openaiHandlers.ImagesEdits)
@@ -96,6 +101,7 @@ func (s *Server) setupRoutes() {
 		v1.POST("/live", s.codexLiveHandler.Handle)
 		v1.GET("/live/:call_id", s.codexLiveHandler.HandleSideband)
 		v1.GET("/concurrency", s.concurrencyStatus)
+		s.devinBridgeHandler.Register(v1.Group("/devin"))
 	}
 
 	s.engine.GET("/v1/tunnel", s.handleWebsocketTunnel)
@@ -689,9 +695,90 @@ func (s *Server) unifiedModelsHandler(openaiHandler *openai.OpenAIAPIHandler, cl
 		if isAnthropicModelsRequest(c) {
 			claudeHandler.ClaudeModels(c)
 		} else {
-			openaiHandler.OpenAIModels(c)
+			s.openAIModelsWithDevinBridge(c, openaiHandler)
 		}
 	}
+}
+
+func (s *Server) chatCompletionsHandler(openaiHandler *openai.OpenAIAPIHandler) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if s.devinBridgeHandler != nil && s.devinBridgeHandler.HandlesChatModel("devin-free") && c.Request != nil && c.Request.Body != nil {
+			const peekLimit = 2 << 20
+			rawJSON, errRead := io.ReadAll(io.LimitReader(c.Request.Body, peekLimit+1))
+			if errRead != nil {
+				c.Request.Body = io.NopCloser(io.MultiReader(bytes.NewReader(rawJSON), c.Request.Body))
+			} else if len(rawJSON) <= peekLimit {
+				model := strings.TrimSpace(ojson.GetBytesNoCopy(rawJSON, "model").String())
+				if devinbridge.IsChatModel(model) && s.devinBridgeHandler.HandlesChatModel(model) {
+					s.devinBridgeHandler.ChatCompletions(c, rawJSON)
+					return
+				}
+				if _, authenticated := c.Get("accessProvider"); authenticated && devinbridge.IsSWELowChatRequest(rawJSON) && s.devinBridgeHandler.CanServeFreeChat(c.Request.Context()) {
+					s.devinBridgeHandler.ChatCompletions(c, rawJSON)
+					return
+				}
+				c.Request.Body = io.NopCloser(bytes.NewReader(rawJSON))
+			} else {
+				c.Request.Body = io.NopCloser(io.MultiReader(bytes.NewReader(rawJSON), c.Request.Body))
+			}
+		}
+		openaiHandler.ChatCompletions(c)
+	}
+}
+
+func (s *Server) openAIModelsWithDevinBridge(c *gin.Context, openaiHandler *openai.OpenAIAPIHandler) {
+	extra := []map[string]any(nil)
+	if s.devinBridgeHandler != nil {
+		extra = s.devinBridgeHandler.ChatModels()
+	}
+	if len(extra) == 0 {
+		openaiHandler.OpenAIModels(c)
+		return
+	}
+	allModels := openaiHandler.Models()
+	filtered := make([]map[string]any, 0, len(allModels)+len(extra))
+	seen := make(map[string]struct{}, len(allModels)+len(extra))
+	for _, model := range allModels {
+		id, _ := model["id"].(string)
+		if id != "" {
+			seen[id] = struct{}{}
+		}
+		m := map[string]any{
+			"id":     model["id"],
+			"object": model["object"],
+		}
+		if created, exists := model["created"]; exists {
+			m["created"] = created
+		}
+		if ownedBy, exists := model["owned_by"]; exists {
+			m["owned_by"] = ownedBy
+		}
+		filtered = append(filtered, m)
+	}
+	for _, model := range extra {
+		id, _ := model["id"].(string)
+		if id != "" {
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+		}
+		m := map[string]any{
+			"id":     model["id"],
+			"object": model["object"],
+		}
+		if created, exists := model["created"]; exists {
+			m["created"] = created
+		}
+		if ownedBy, exists := model["owned_by"]; exists {
+			m["owned_by"] = ownedBy
+		}
+		filtered = append(filtered, m)
+	}
+	openaiHandler.WriteModelListResponse(c, openaiHandler.HandlerType(), gin.H{
+		"object": "list",
+		"data":   filtered,
+	})
 }
 
 func grokModelsFromHomeEntries(entries []homeModelEntry) []grokbuild.ModelInfo {

@@ -24,6 +24,7 @@ import (
 	codexlive "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/live"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/client/musecode"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/devinbridge"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/githubauth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/managementasset"
@@ -59,7 +60,9 @@ type Server struct {
 	handlers         *handlers.BaseAPIHandler
 	codexLiveHandler *codexlive.Handler
 	museCodeHandler  *musecode.Handler
-	tunnelHub        *wstunnel.Hub
+	// devinBridgeHandler serves /v1/devin (Devin sessions across orgs).
+	devinBridgeHandler *devinbridge.Handler
+	tunnelHub          *wstunnel.Hub
 
 	// cfg holds the current server configuration.
 	cfgMu sync.RWMutex
@@ -510,6 +513,9 @@ func (s *Server) Stop(ctx context.Context) error {
 	}
 	if s.codexLiveHandler != nil {
 		s.codexLiveHandler.Close()
+	}
+	if s.devinBridgeHandler != nil {
+		s.devinBridgeHandler.Close()
 	}
 	if s.tunnelHub != nil {
 		s.tunnelHub.Close()
