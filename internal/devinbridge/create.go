@@ -104,7 +104,6 @@ func (b *Bridge) createWithOrigin(ctx context.Context, prompt, orgName string, r
 		return nil, errSlot
 	}
 	b.throttle(ctx, org.Name)
-	b.spendCreate()
 	return b.createWebapp(ctx, org, prompt, request, sessionID, explicitID, origin)
 }
 
@@ -408,7 +407,6 @@ func (b *Bridge) dispatchOnce(ctx context.Context) bool {
 			continue
 		}
 		b.throttle(ctx, org.Name)
-		b.spendCreate()
 		_, explicitID := requestedSessionID(t.Request)
 		body, errCreate := b.createWebapp(ctx, org, t.Prompt, t.Request, t.SessionID, explicitID, sessionOriginAPI)
 		b.createMu.Unlock()

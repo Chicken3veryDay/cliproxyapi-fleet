@@ -221,6 +221,7 @@ func (b *Bridge) createWebapp(ctx context.Context, org config.DevinBridgeOrg, pr
 		}
 		token = refreshed
 	}
+	b.spendCreate()
 	b.store.recordPendingCreate(sessionID, org.Name, origin, b.now())
 	url := b.cfg().EffectiveWebappBaseURL() + "/api/sessions"
 	resp := b.call(ctx, http.MethodPost, url, b.webappHeaders(org, token), body, b.retryAttempts)

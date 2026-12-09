@@ -218,6 +218,50 @@ func TestHourlyCreateCap(t *testing.T) {
 	}
 }
 
+func TestPreflightErrorsDoNotSpendHourlyCreateCap(t *testing.T) {
+	f := newFakeDevin(t)
+	f.addSession("org-a", "devin-aaaa0001", "working")
+	clock := newTestClock()
+	opts := testOptions()
+	opts.Now = clock.Now
+	cfg := f.bridgeConfig()
+	cfg.MaxCreatesPerHour = 1
+	cfg.MaxSessionsPerOrg = 10
+	b := newTestBridge(t, cfg, opts)
+	ctx := context.Background()
+
+	// Pre-flight 409 conflicts must not consume the hourly create cap.
+	for i := 0; i < 2; i++ {
+		_, errConflict := b.Create(ctx, "x", "org-a", []byte(`{"session_id":"devin-aaaa0001"}`))
+		if errConflict == nil || errConflict.Status != http.StatusConflict {
+			t.Fatalf("attempt %d: err = %+v, want 409", i+1, errConflict)
+		}
+	}
+	if _, errCreate := b.Create(ctx, "x", "org-a", nil); errCreate != nil {
+		t.Fatalf("create after pre-flight 409s failed: %+v", errCreate)
+	}
+	if _, errCap := b.Create(ctx, "x", "org-a", nil); errCap == nil || errCap.Status != http.StatusTooManyRequests {
+		t.Fatalf("second real create: err = %+v, want 429", errCap)
+	}
+
+	// Pre-flight 503 verification failures must not consume the hourly create cap.
+	f503 := newFakeDevin(t)
+	f503.detailFailures.Store(2)
+	cfg503 := f503.bridgeConfig()
+	cfg503.MaxCreatesPerHour = 1
+	cfg503.MaxSessionsPerOrg = 10
+	b503 := newTestBridge(t, cfg503, opts)
+	for i := 0; i < 2; i++ {
+		_, errPre := b503.Create(ctx, "x", "org-a", []byte(`{"session_id":"devin-bbbb0002"}`))
+		if errPre == nil || errPre.Status != http.StatusServiceUnavailable {
+			t.Fatalf("503 attempt %d: err = %+v, want 503 (not 429)", i+1, errPre)
+		}
+	}
+	if _, errCreate := b503.Create(ctx, "x", "org-a", nil); errCreate != nil {
+		t.Fatalf("create after pre-flight 503s failed: %+v", errCreate)
+	}
+}
+
 func TestListCacheLimitsPolling(t *testing.T) {
 	f := newFakeDevin(t)
 	f.addSession("org-a", "devin-aaaa0001", "working")
