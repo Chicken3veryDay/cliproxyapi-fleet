@@ -704,6 +704,17 @@ func TestLocalStorageTokenRefreshFromLogAndSSTable(t *testing.T) {
 		t.Fatalf("fetchTokenFromLocalStorage(snappy ldb) = (%q, %v), want %q", got3, err3, token3)
 	}
 
+	// 5b. JSON object auth1_session ({"token":"auth1_...","userId":"..."}).
+	jsonDir := t.TempDir()
+	jsonPayload := `{"token":"` + token3 + `","userId":"user-1234567890"}`
+	writeTestSSTable(t, filepath.Join(jsonDir, "000005.ldb"), []testSSTEntry{
+		{userKey: devinKey, seq: 80, valType: levelDBTypeValue, val: []byte("\x01" + jsonPayload)},
+	}, true)
+	gotJSON, errJSON := fetchTokenFromLocalStorage(jsonDir, "app.devin.ai")
+	if errJSON != nil || gotJSON != token3 {
+		t.Fatalf("fetchTokenFromLocalStorage(json object) = (%q, %v), want %q", gotJSON, errJSON, token3)
+	}
+
 	// 6. Bridge.RefreshToken with cdp-url="none" uses LocalStorageDir.
 	f := newFakeDevin(t)
 	f.validToken = token2
@@ -1175,6 +1186,120 @@ func TestQueuedCreateWithAlreadyCreatedSessionIDIsIdempotent(t *testing.T) {
 	if got := ojson.GetBytes(res.body, "session_id").String(); got != ownID {
 		t.Fatalf("queued idempotent session_id = %q, want %q", got, ownID)
 	}
+	mu.Lock()
+	posts := webappPosts
+	mu.Unlock()
+	if posts != 1 {
+		t.Fatalf("webapp POST count = %d, want 1", posts)
+	}
+}
+
+func TestV3MissingSession403UnauthorizedAllowsExplicitCreate(t *testing.T) {
+	// r4-m1 regression: live Devin v3 GET /v3/organizations/{org}/sessions/{id}
+	// returns HTTP 403 with JSON detail "Unauthorized" for a never-created ID.
+	// Explicit session_id create must treat that exact v3 shape as missing and
+	// proceed, while 401 and other 403 bodies still fail closed with retryable 503.
+	var mu sync.Mutex
+	v3Status := http.StatusForbidden
+	v3Body := map[string]any{
+		"type":     "about:blank",
+		"title":    "Forbidden",
+		"status":   403,
+		"detail":   "Unauthorized",
+		"instance": "/v3/organizations/org-aaa/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	}
+	webappPosts := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/toggleable-agent-versions":
+			writeFakeJSON(w, http.StatusOK, map[string]any{
+				"free_for_teams_eligible": true, "free_for_teams_active": 0, "free_for_teams_limit": 2, "free_for_teams_slot_devin_ids": []string{},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/sessions":
+			webappPosts++
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			id, _ := body["devin_id"].(string)
+			writeFakeJSON(w, http.StatusOK, map[string]any{"devin_id": id, "is_new_session": true})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v3/organizations/org-aaa/sessions/"):
+			writeFakeJSON(w, v3Status, v3Body)
+		default:
+			writeFakeJSON(w, http.StatusNotFound, map[string]string{"detail": "no route"})
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := &config.Config{
+		DevinBridge: config.DevinBridgeConfig{
+			Enabled:           true,
+			BaseURL:           srv.URL,
+			WebappBaseURL:     srv.URL,
+			WebappToken:       "auth1_r4m1_test_token_1234567890",
+			CDPURL:            "none",
+			FreeOnly:          true,
+			MaxSessionsPerOrg: 2,
+			Orgs: []config.DevinBridgeOrg{
+				{Name: "org-a", OrgID: "org-aaa", APIKey: "devin-session-token$test-a"},
+			},
+		},
+	}
+	h := NewHandler(cfg, filepath.Join(t.TempDir(), "state.json"), Options{
+		RetryAttempts:    1,
+		RetryBackoff:     time.Millisecond,
+		MinCreateGap:     -1,
+		ListCacheTTL:     -1,
+		ChatPollInterval: time.Millisecond,
+		manualDispatch:   true,
+	})
+	t.Cleanup(h.Close)
+	engine := gin.New()
+	v1 := engine.Group("/v1", func(c *gin.Context) {
+		c.Set("accessProvider", "test")
+		c.Next()
+	})
+	h.Register(v1.Group("/devin"))
+
+	// 1. Live v3 403 Unauthorized shape -> treated as missing -> create succeeds.
+	id1 := "devin-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	rec1 := httptest.NewRecorder()
+	engine.ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/devin/sessions",
+		strings.NewReader(`{"prompt":"run task","org":"org-a","session_id":"`+id1+`"}`)))
+	if rec1.Code != http.StatusCreated {
+		t.Fatalf("v3 403 Unauthorized create status = %d, want 201; body=%s", rec1.Code, rec1.Body.String())
+	}
+	if got := ojson.GetBytes(rec1.Body.Bytes(), "session_id").String(); got != id1 {
+		t.Fatalf("session_id = %q, want %q", got, id1)
+	}
+
+	// 2. Non-Unauthorized 403 (e.g. WAF/policy block) -> fails closed with retryable 503 and 0 extra POSTs.
+	mu.Lock()
+	v3Status = http.StatusForbidden
+	v3Body = map[string]any{"detail": "ip blocked"}
+	mu.Unlock()
+	id2 := "devin-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	rec2 := httptest.NewRecorder()
+	engine.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/devin/sessions",
+		strings.NewReader(`{"prompt":"run task","org":"org-a","session_id":"`+id2+`"}`)))
+	if rec2.Code != http.StatusServiceUnavailable || rec2.Header().Get("x-should-retry") != "true" {
+		t.Fatalf("other 403 status=%d retry=%q, want 503 + true; body=%s", rec2.Code, rec2.Header().Get("x-should-retry"), rec2.Body.String())
+	}
+
+	// 3. 401 Unauthorized -> fails closed with retryable 503 and 0 extra POSTs.
+	mu.Lock()
+	v3Status = http.StatusUnauthorized
+	v3Body = map[string]any{"detail": "Unauthorized"}
+	mu.Unlock()
+	id3 := "devin-cccccccccccccccccccccccccccccccc"
+	rec3 := httptest.NewRecorder()
+	engine.ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/v1/devin/sessions",
+		strings.NewReader(`{"prompt":"run task","org":"org-a","session_id":"`+id3+`"}`)))
+	if rec3.Code != http.StatusServiceUnavailable || rec3.Header().Get("x-should-retry") != "true" {
+		t.Fatalf("401 status=%d retry=%q, want 503 + true; body=%s", rec3.Code, rec3.Header().Get("x-should-retry"), rec3.Body.String())
+	}
+
 	mu.Lock()
 	posts := webappPosts
 	mu.Unlock()

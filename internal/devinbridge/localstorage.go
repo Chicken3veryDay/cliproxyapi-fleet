@@ -450,8 +450,8 @@ func iterLevelDBBlock(blk []byte, fn func(key, val []byte) bool) {
 }
 
 // decodeLocalStorageAuth1 decodes a Chromium Local Storage value (0x01 Latin1
-// or 0x00 UTF-16LE prefix, optional surrounding JSON quotes) and validates it
-// as an auth1_ session token.
+// or 0x00 UTF-16LE prefix; bare token, quoted token, or JSON object with a
+// "token" field) and validates it as an auth1_ session token.
 func decodeLocalStorageAuth1(val []byte) string {
 	if len(val) == 0 {
 		return ""
@@ -473,8 +473,7 @@ func decodeLocalStorageAuth1(val []byte) string {
 	default:
 		s = string(val)
 	}
-	s = strings.TrimSpace(s)
-	s = strings.Trim(s, "\"")
+	s = parseAuth1(s)
 	if !strings.HasPrefix(s, "auth1_") || len(s) < 22 || s == "auth1_session" {
 		return ""
 	}
