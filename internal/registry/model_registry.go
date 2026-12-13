@@ -161,6 +161,37 @@ type ThinkingSupport struct {
 	// Levels defines discrete reasoning effort levels (e.g., "low", "medium", "high").
 	// When set, the model uses level-based reasoning instead of token budgets.
 	Levels []string `json:"levels,omitempty" yaml:"levels,omitempty"`
+	// Modes lists catalog reasoning modes (e.g. "persistent") that are not
+	// effort levels. It is read from the catalog but never re-serialized.
+	Modes []string `json:"-" yaml:"-"`
+}
+
+// UnmarshalJSON reads catalog thinking modes without exposing them through
+// ThinkingSupport's normal JSON serialization.
+func (t *ThinkingSupport) UnmarshalJSON(data []byte) error {
+	type thinkingSupportAlias ThinkingSupport
+	aux := struct {
+		*thinkingSupportAlias
+		Modes []string `json:"modes"`
+	}{thinkingSupportAlias: (*thinkingSupportAlias)(t)}
+	if errUnmarshal := json.Unmarshal(data, &aux); errUnmarshal != nil {
+		return errUnmarshal
+	}
+	t.Modes = aux.Modes
+	return nil
+}
+
+// HasMode reports whether the catalog advertises the named reasoning mode.
+func (t *ThinkingSupport) HasMode(mode string) bool {
+	if t == nil {
+		return false
+	}
+	for _, candidate := range t.Modes {
+		if strings.EqualFold(strings.TrimSpace(candidate), mode) {
+			return true
+		}
+	}
+	return false
 }
 
 // ModelRegistration tracks a model's availability
@@ -894,6 +925,9 @@ func cloneModelInfo(model *ModelInfo) *ModelInfo {
 		copyThinking := *model.Thinking
 		if len(model.Thinking.Levels) > 0 {
 			copyThinking.Levels = append([]string(nil), model.Thinking.Levels...)
+		}
+		if len(model.Thinking.Modes) > 0 {
+			copyThinking.Modes = append([]string(nil), model.Thinking.Modes...)
 		}
 		copyModel.Thinking = &copyThinking
 	}

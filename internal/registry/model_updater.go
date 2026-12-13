@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -134,6 +135,9 @@ func modelSectionChanged(a, b []*ModelInfo) bool {
 	for i := range a {
 		if a[i] != nil && b[i] != nil {
 			if !reflect.DeepEqual(a[i].NativeCapabilities, b[i].NativeCapabilities) || a[i].SupportConfigurationUpdate != b[i].SupportConfigurationUpdate {
+				return true
+			}
+			if a[i].Thinking != nil && b[i].Thinking != nil && !slices.Equal(a[i].Thinking.Modes, b[i].Thinking.Modes) {
 				return true
 			}
 		}

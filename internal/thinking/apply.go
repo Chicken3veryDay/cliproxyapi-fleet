@@ -325,8 +325,11 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 		levelModel.Thinking = &levelSupport
 		modelInfo = &levelModel
 	}
+	// Native Codex persistent mode keeps its baseline effort verbatim; later
+	// configuration_update efforts are still validated.
+	codexPersistent := !isPluginApplier && isNativeCodexPersistentDoc(doc, docValid, modelInfo, baseModel, fromFormat, providerFormat, suffixResult.HasSuffix)
 	if nativeResponses {
-		normalized, errNormalize := normalizeNativeResponsesEffortDoc(doc, docValid, modelInfo, applier, fromFormat, providerFormat, HasThinkingSuffix(model))
+		normalized, errNormalize := normalizeNativeResponsesEffortDoc(doc, docValid, modelInfo, applier, fromFormat, providerFormat, HasThinkingSuffix(model) || codexPersistent)
 		modified = modified || normalized
 		if errNormalize != nil {
 			return modified, errNormalize
@@ -355,6 +358,13 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 				entry.Debug("thinking: processed config to apply |")
 			}
 		}
+		return modified, nil
+	}
+	if codexPersistent {
+		log.WithFields(log.Fields{
+			"provider": providerKey,
+			"model":    modelInfo.ID,
+		}).Debug("thinking: native codex persistent mode, passthrough |")
 		return modified, nil
 	}
 	if !isPluginApplier && fromFormat == "claude" && providerFormat == "claude" && !suffixResult.HasSuffix && (!docValid || !doc.Get("thinking").Exists() || doc.Get("thinking").Type == ojson.Null) {
