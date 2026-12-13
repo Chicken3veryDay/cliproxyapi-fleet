@@ -146,7 +146,7 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 			applyCodexClientProviderCapabilities(entry, id, providersForModel)
 			applyCodexClientSearchToolSupport(entry, id, true, searchToolProvidersForModel, toolSearchCapabilityForModel)
 			applyCPAWebSearchCapability(entry, id, webSearchCapabilityForModel, clientVersion)
-			sanitizeCodexClientReasoningMetadata(entry, clientVersion)
+			sanitizeCodexClientReasoningMetadata(entry, clientVersion, true)
 			applyCodexClientVisibilityOverride(entry, id)
 			if optimizeMultiAgentV2 {
 				entry["multi_agent_version"] = "v2"
@@ -162,7 +162,7 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 		applyCodexClientMaxTokens(entry, model)
 		applyCodexClientSearchToolSupport(entry, id, false, searchToolProvidersForModel, toolSearchCapabilityForModel)
 		applyCPAWebSearchCapability(entry, id, webSearchCapabilityForModel, clientVersion)
-		sanitizeCodexClientReasoningMetadata(entry, clientVersion)
+		sanitizeCodexClientReasoningMetadata(entry, clientVersion, false)
 		applyCodexClientVisibilityOverride(entry, id)
 		applyCodexClientDevinDisplayName(entry, id, model, providersForModel)
 		applyCodexClientApplyPatchCapability(entry, id, applyPatchCapabilityForModel)
@@ -864,11 +864,15 @@ func applyCodexClientThinkingMetadata(entry map[string]any, thinking *registry.T
 	entry["default_reasoning_level"] = defaultLevel
 }
 
-func sanitizeCodexClientReasoningMetadata(entry map[string]any, clientVersion string) {
+// sanitizeCodexClientReasoningMetadata keeps only reasoning levels the client can
+// parse. allowPersistent is set only for an entry cloned from its own catalog
+// template, so the persistent level is passed through but never inherited.
+func sanitizeCodexClientReasoningMetadata(entry map[string]any, clientVersion string, allowPersistent bool) {
 	rawLevels, ok := entry["supported_reasoning_levels"].([]any)
 	if !ok {
 		return
 	}
+	keepPersistent := allowPersistent && codexClientEntryAdvertisesPersistent(entry, clientVersion)
 
 	levels := make([]any, 0, len(rawLevels))
 	allowedDefaults := make(map[string]struct{}, len(rawLevels))
@@ -877,7 +881,14 @@ func sanitizeCodexClientReasoningMetadata(entry map[string]any, clientVersion st
 		if !ok {
 			continue
 		}
-		level := normalizeCodexClientReasoningLevel(stringModelValue(levelEntry, "effort"), clientVersion)
+		rawLevel := stringModelValue(levelEntry, "effort")
+		level := normalizeCodexClientReasoningLevel(rawLevel, clientVersion)
+		if level == "" && keepPersistent && strings.EqualFold(strings.TrimSpace(rawLevel), codexClientPersistentReasoningLevel) {
+			clonedEntry := cloneCodexClientModelMap(levelEntry)
+			clonedEntry["effort"] = codexClientPersistentReasoningLevel
+			levels = append(levels, clonedEntry)
+			continue
+		}
 		if level == "" {
 			continue
 		}
@@ -900,6 +911,30 @@ func sanitizeCodexClientReasoningMetadata(entry map[string]any, clientVersion st
 
 	entry["supported_reasoning_levels"] = levels
 	entry["default_reasoning_level"] = defaultLevel
+}
+
+// codexClientPersistentReasoningLevel is the effort the stock Codex catalog lists
+// for models that also ship model_messages.persistent_instructions. It is never
+// synthesized or chosen as a default.
+const codexClientPersistentReasoningLevel = "persistent"
+
+// codexClientEntryAdvertisesPersistent reports whether a template entry carries
+// the persistent instructions the level needs and the client meets the entry's
+// own minimal_client_version. Legacy clients never receive it.
+func codexClientEntryAdvertisesPersistent(entry map[string]any, clientVersion string) bool {
+	if !supportsExtendedReasoningLevels(clientVersion) {
+		return false
+	}
+	messages, ok := entry["model_messages"].(map[string]any)
+	if !ok || stringModelValue(messages, "persistent_instructions") == "" {
+		return false
+	}
+	minimal := stringModelValue(entry, "minimal_client_version")
+	if len(parseDottedVersion(minimal)) == 0 {
+		return false
+	}
+	cmp, ok := compareDottedVersions(clientVersion, minimal)
+	return !ok || cmp >= 0
 }
 
 func normalizeCodexClientReasoningLevel(rawLevel string, clientVersion string) string {

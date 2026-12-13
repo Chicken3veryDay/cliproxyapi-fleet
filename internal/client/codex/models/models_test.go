@@ -685,7 +685,7 @@ func TestSanitizeCodexClientReasoningMetadataPreservesEmptyArray(t *testing.T) {
 				"supported_reasoning_levels": tt.levels,
 				"default_reasoning_level":    "max",
 			}
-			sanitizeCodexClientReasoningMetadata(entry, tt.version)
+			sanitizeCodexClientReasoningMetadata(entry, tt.version, false)
 
 			encodedEntry, errMarshal := json.Marshal(entry)
 			if errMarshal != nil {
@@ -2312,5 +2312,92 @@ func TestCodexClientCatalogUsesFleetGPT62ContextWindow(t *testing.T) {
 		if fmt.Sprint(levels) != fmt.Sprint(want) {
 			t.Errorf("%s reasoning levels = %v, want %v", slug, levels, want)
 		}
+	}
+}
+
+func TestCodexClientModelsResponse_PersistentReasoningLevelOnlyWhereAdvertised(t *testing.T) {
+	_, revision := registry.GetCodexClientModelsSnapshot()
+	codexClientModelTemplatesMu.Lock()
+	previousLoaded := codexClientModelTemplatesLoaded
+	previousRevision := codexClientModelTemplatesRevision
+	previousTemplates := codexClientModelTemplates
+	previousDefault := codexClientDefaultTemplate
+	previousErr := codexClientModelTemplatesErr
+	codexClientModelTemplatesLoaded = false
+	codexClientModelTemplatesMu.Unlock()
+	t.Cleanup(func() {
+		codexClientModelTemplatesMu.Lock()
+		codexClientModelTemplatesLoaded = previousLoaded
+		codexClientModelTemplatesRevision = previousRevision
+		codexClientModelTemplates = previousTemplates
+		codexClientDefaultTemplate = previousDefault
+		codexClientModelTemplatesErr = previousErr
+		codexClientModelTemplatesMu.Unlock()
+	})
+
+	// Trimmed from the stock Codex 0.177.4 bundled catalog: gpt-6.3-astra lists
+	// persistent with persistent_instructions; gpt-6-astra has instructions but no
+	// persistent level. gpt-5.5 is the default template for non-template models.
+	model := func(slug, minimal, levels, instructions string) string {
+		return `{"slug":"` + slug + `","display_name":"` + slug + `","description":"d","base_instructions":"b",` +
+			`"minimal_client_version":"` + minimal + `","visibility":"list","context_window":272000,` +
+			`"max_context_window":872000,"priority":1,"default_reasoning_level":"low",` +
+			`"supported_reasoning_levels":[` + levels + `],` +
+			`"model_messages":{"persistent_instructions":` + instructions + `}}`
+	}
+	level := func(effort string) string { return `{"effort":"` + effort + `","description":"` + effort + `"}` }
+	stock := level("low") + "," + level("medium") + "," + level("high") + "," + level("xhigh") + "," + level("max") + "," + level("ultra")
+	withPersistent := stock + "," + level("persistent")
+	snapshot := []byte(`{"models":[` +
+		model("gpt-6.3-astra", "0.177.0", withPersistent+","+level("bogus"), `"## Overview"`) + "," +
+		model("gpt-6-astra", "0.144.0", stock, `"## Overview"`) + "," +
+		model("persistent-null-instructions", "0.177.0", withPersistent, `null`) + "," +
+		model("gpt-5.5", "0.177.0", withPersistent, `"## Overview"`) +
+		`]}`)
+	if _, _, errLoad := loadCodexClientModelTemplatesSnapshot(snapshot, revision); errLoad != nil {
+		t.Fatalf("loadCodexClientModelTemplatesSnapshot: %v", errLoad)
+	}
+
+	extended := []string{"low", "medium", "high", "xhigh", "max", "ultra"}
+	legacy := []string{"low", "medium", "high", "xhigh"}
+	tests := []struct {
+		name    string
+		version string
+		slug    string
+		want    []string
+	}{
+		{name: "supported client sees advertised persistent", version: "0.177.4", slug: "gpt-6.3-astra", want: append(append([]string(nil), extended...), "persistent")},
+		{name: "unknown client version keeps modern levels", version: "", slug: "gpt-6.3-astra", want: append(append([]string(nil), extended...), "persistent")},
+		{name: "client below model minimum", version: "0.176.9", slug: "gpt-6.3-astra", want: extended},
+		{name: "legacy client", version: "0.143.9", slug: "gpt-6.3-astra", want: legacy},
+		{name: "absent support is not invented", version: "0.177.4", slug: "gpt-6-astra", want: extended},
+		{name: "persistent without instructions", version: "0.177.4", slug: "persistent-null-instructions", want: extended},
+		{name: "non-template model does not inherit persistent", version: "0.177.4", slug: "unknown-persistent-test-model", want: extended},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := BuildResponseForClient([]map[string]any{{"id": tt.slug}}, func(string) []string {
+				return []string{"codex"}
+			}, false, tt.version)
+			models, ok := resp["models"].([]map[string]any)
+			if !ok || len(models) != 1 {
+				t.Fatalf("models = %#v, want one model", resp["models"])
+			}
+			rawLevels, _ := models[0]["supported_reasoning_levels"].([]any)
+			got := make([]string, 0, len(rawLevels))
+			for _, raw := range rawLevels {
+				entry, _ := raw.(map[string]any)
+				got = append(got, stringModelValue(entry, "effort"))
+			}
+			if fmt.Sprint(got) != fmt.Sprint(tt.want) {
+				t.Fatalf("reasoning levels = %v, want %v", got, tt.want)
+			}
+			if gotDefault := stringModelValue(models[0], "default_reasoning_level"); gotDefault != "low" {
+				t.Fatalf("default_reasoning_level = %q, want low", gotDefault)
+			}
+			if _, err := MarshalCompact(resp); err != nil {
+				t.Fatalf("MarshalCompact: %v", err)
+			}
+		})
 	}
 }
