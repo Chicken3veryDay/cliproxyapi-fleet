@@ -146,7 +146,7 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 			applyCodexClientProviderCapabilities(entry, id, providersForModel)
 			applyCodexClientSearchToolSupport(entry, id, true, searchToolProvidersForModel, toolSearchCapabilityForModel)
 			applyCPAWebSearchCapability(entry, id, webSearchCapabilityForModel, clientVersion)
-			sanitizeCodexClientReasoningMetadata(entry, clientVersion, true)
+			sanitizeCodexClientReasoningMetadata(entry, clientVersion, isPureCodexProvider(id, providersForModel))
 			applyCodexClientVisibilityOverride(entry, id)
 			if optimizeMultiAgentV2 {
 				entry["multi_agent_version"] = "v2"
@@ -873,6 +873,7 @@ func sanitizeCodexClientReasoningMetadata(entry map[string]any, clientVersion st
 		return
 	}
 	keepPersistent := allowPersistent && codexClientEntryAdvertisesPersistent(entry, clientVersion)
+	var persistent map[string]any
 
 	levels := make([]any, 0, len(rawLevels))
 	allowedDefaults := make(map[string]struct{}, len(rawLevels))
@@ -883,11 +884,9 @@ func sanitizeCodexClientReasoningMetadata(entry map[string]any, clientVersion st
 		}
 		rawLevel := stringModelValue(levelEntry, "effort")
 		level := normalizeCodexClientReasoningLevel(rawLevel, clientVersion)
-		if level == "" && keepPersistent && strings.EqualFold(strings.TrimSpace(rawLevel), codexClientPersistentReasoningLevel) {
-			clonedEntry := cloneCodexClientModelMap(levelEntry)
-			clonedEntry["effort"] = codexClientPersistentReasoningLevel
-			levels = append(levels, clonedEntry)
-			continue
+		if level == "" && keepPersistent && persistent == nil && strings.EqualFold(strings.TrimSpace(rawLevel), codexClientPersistentReasoningLevel) {
+			persistent = cloneCodexClientModelMap(levelEntry)
+			persistent["effort"] = codexClientPersistentReasoningLevel
 		}
 		if level == "" {
 			continue
@@ -909,6 +908,10 @@ func sanitizeCodexClientReasoningMetadata(entry map[string]any, clientVersion st
 		defaultLevel = stringModelValue(levels[0].(map[string]any), "effort")
 	}
 
+	// Append the mode after picking a default from ordinary effort levels.
+	if persistent != nil {
+		levels = append(levels, persistent)
+	}
 	entry["supported_reasoning_levels"] = levels
 	entry["default_reasoning_level"] = defaultLevel
 }

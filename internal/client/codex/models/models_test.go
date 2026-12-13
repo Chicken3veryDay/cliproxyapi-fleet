@@ -2401,3 +2401,27 @@ func TestCodexClientModelsResponse_PersistentReasoningLevelOnlyWhereAdvertised(t
 		})
 	}
 }
+
+func TestPersistentIsOptionalAndNeverDefault(t *testing.T) {
+	p := map[string]any{"effort": "persistent"}
+	m := map[string]any{"effort": "medium"}
+	for _, tc := range []struct {
+		name   string
+		levels []any
+		allow  bool
+		want   int
+		def    string
+	}{
+		{"mixed provider", []any{p, m}, false, 1, "medium"},
+		{"no ordinary levels", []any{p}, true, 0, ""},
+		{"first and duplicated", []any{p, m, p}, true, 2, "medium"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := map[string]any{"model_messages": map[string]any{"persistent_instructions": "mode"}, "minimal_client_version": "0.177.0", "supported_reasoning_levels": tc.levels, "default_reasoning_level": "persistent"}
+			sanitizeCodexClientReasoningMetadata(entry, "0.177.4", tc.allow)
+			if len(entry["supported_reasoning_levels"].([]any)) != tc.want || stringModelValue(entry, "default_reasoning_level") != tc.def {
+				t.Fatalf("unexpected mode list or default: %v", entry)
+			}
+		})
+	}
+}
