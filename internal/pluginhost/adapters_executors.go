@@ -3,6 +3,7 @@ package pluginhost
 import (
 	"bytes"
 	"context"
+
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -12,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginwire"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
@@ -652,22 +655,10 @@ func (a *executorAdapter) homeExecutorUnavailableError() *coreauth.Error {
 	}
 }
 
-func (a *executorAdapter) validateHomeLocalExecutorRequest(ctx context.Context, req pluginapi.ExecutorRequest) error {
+func (a *executorAdapter) validateHomeLocalExecutorGrant(ctx context.Context) error {
 	grant, local := homeplugins.ExecutorGrant(ctx)
 	if !local {
 		return nil
-	}
-	modelChanged := &coreauth.Error{Code: "local_executor_model_changed", Message: "plugin payload changes the model authorized by Home", HTTPStatus: http.StatusBadRequest}
-	if req.Model != grant.Model {
-		return modelChanged
-	}
-	for _, body := range [][]byte{req.Payload, req.OriginalRequest} {
-		doc := ojson.NewDoc(body)
-		for _, path := range []string{"model", "request.model"} {
-			if value := doc.Get(path).String(); value != "" && value != grant.Model {
-				return modelChanged
-			}
-		}
 	}
 	a.host.mu.Lock()
 	loaded := a.homePlugin
@@ -687,6 +678,26 @@ func (a *executorAdapter) validateHomeLocalExecutorRequest(ctx context.Context, 
 		return a.homeExecutorUnavailableError()
 	}
 	return nil
+}
+
+func (a *executorAdapter) validateHomeLocalExecutorRequest(ctx context.Context, req pluginapi.ExecutorRequest) error {
+	grant, local := homeplugins.ExecutorGrant(ctx)
+	if !local {
+		return nil
+	}
+	modelChanged := &coreauth.Error{Code: "local_executor_model_changed", Message: "plugin payload changes the model authorized by Home", HTTPStatus: http.StatusBadRequest}
+	if req.Model != grant.Model {
+		return modelChanged
+	}
+	for _, body := range [][]byte{req.Payload, req.OriginalRequest} {
+		doc := ojson.NewDoc(body)
+		for _, path := range []string{"model", "request.model"} {
+			if value := doc.Get(path).String(); value != "" && value != grant.Model {
+				return modelChanged
+			}
+		}
+	}
+	return a.validateHomeLocalExecutorGrant(ctx)
 }
 
 func (a *executorAdapter) homeLocalExecutorError(ctx context.Context, err error) error {
@@ -748,6 +759,11 @@ func (a *executorAdapter) prepareExecutorCall(ctx context.Context, auth *coreaut
 	outputFormat, errOutput := a.selectExecutorOutputFormat(requestedFormat, inputFormat)
 	if errOutput != nil {
 		return preparedExecutorCall{}, errOutput
+	}
+	if inputRequested == sdktranslator.FormatOpenAIResponse {
+		if errExpand := a.expandResponsesCompactionCapsules(ctx, &req, &opts, inputFormat); errExpand != nil {
+			return preparedExecutorCall{}, errExpand
+		}
 	}
 
 	grant, local := homeplugins.ExecutorGrant(ctx)
@@ -1002,7 +1018,7 @@ func executorNativeStreamResponseTranslatorExists(from, to sdktranslator.Format)
 
 func (a *executorAdapter) translateExecutorResponse(ctx context.Context, prepared preparedExecutorCall, payload []byte, stream bool, param *any) []byte {
 	if prepared.requestedFormat == "" || prepared.outputFormat == prepared.requestedFormat {
-		out := bytes.Clone(payload)
+		out := adapterBody(payload, a.executor)
 		if prepared.requestedFormat == sdktranslator.FormatOpenAIResponse {
 			out = helps.EnsureResponsesUsageDetails(out)
 		}
@@ -1064,8 +1080,11 @@ func (a *executorAdapter) translateExecutorStreamChunks(ctx context.Context, pre
 	if sameFormat && sdktranslator.HasStreamResponseTransformer(prepared.outputFormat, prepared.requestedFormat) {
 		in = deframeExecutorSSEChunks(ctx, in)
 	}
+	attempt, cancelAttempt := context.WithCancel(ctx)
+	ctx = pluginwire.WithAttempt(attempt)
 	out := make(chan pluginapi.ExecutorStreamChunk)
 	go func() {
+		defer cancelAttempt()
 		defer close(out)
 		var param any
 		for {
@@ -1180,7 +1199,24 @@ func (a *executorAdapter) executeWithAttribution(ctx context.Context, auth *core
 		}
 		return coreexecutor.Response{}, nil, errAvailable
 	}
+	if auth == nil {
+		if errGrant := a.validateHomeLocalExecutorGrant(ctx); errGrant != nil {
+			return coreexecutor.Response{}, nil, errGrant
+		}
+	}
+	if opts.Alt == "responses/compact" || helps.HasResponsesCompactionTriggerRequest(req, opts) {
+		useHostCompaction, errCompactionMode := a.usesHostResponsesCompaction(req, opts)
+		if errCompactionMode != nil {
+			return coreexecutor.Response{}, nil, errCompactionMode
+		}
+		if useHostCompaction {
+			return a.executeHostResponsesCompaction(ctx, auth, req, opts)
+		}
+	}
+	return a.executePreparedWithAttribution(ctx, auth, req, opts, nil)
+}
 
+func (a *executorAdapter) executePreparedWithAttribution(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options, finalize func(coreexecutor.Response) (coreexecutor.Response, error)) (resp coreexecutor.Response, attribution *pluginapi.UsageAttribution, err error) {
 	reporter := a.newUsageReporter(ctx, auth, req.Model)
 
 	defer func() {
@@ -1218,7 +1254,7 @@ func (a *executorAdapter) executeWithAttribution(ctx context.Context, auth *core
 		reporter.StartResponseTTFT()
 	}
 
-	pluginReq := buildExecutorRequest(a.host, a.Identifier(), auth, prepared.req, prepared.opts)
+	pluginReq := buildExecutorRequestForCall(a.host, a.Identifier(), auth, prepared.req, prepared.opts, binaryAdapter(a.executor))
 	if auth == nil {
 		if errLocal := a.validateHomeLocalExecutorRequest(ctx, pluginReq); errLocal != nil {
 			return coreexecutor.Response{}, nil, errLocal
@@ -1234,19 +1270,40 @@ func (a *executorAdapter) executeWithAttribution(ctx context.Context, auth *core
 		return coreexecutor.Response{}, nil, a.homeLocalExecutorError(ctx, errExecute)
 	}
 
+	var detail usage.Detail
 	if reporter != nil {
 		reporter.ApplyPluginExecutorAttribution(a.pluginID, pluginResp.Attribution)
 		reporter.RecordFirstPacket()
-		detail := helps.ParsePluginExecutorResponseUsage(prepared.outputFormat.String(), pluginResp.Payload)
+		detail = helps.ParsePluginExecutorResponseUsage(prepared.outputFormat.String(), pluginResp.Payload)
+		if measurements := helps.NormalizePluginUsageMeasurements(a.pluginID, pluginResp.UsageMeasurements); len(measurements) > 0 {
+			detail.Measurements = usage.MeasurementsPtr(helps.MergeUsageMeasurements(detail.MeasurementSlice(), measurements))
+		}
+	} else {
+		helps.ObservePluginUsageMeasurements(ctx, a.pluginID, pluginResp.UsageMeasurements)
+	}
+
+	translatedResp := coreexecutor.Response{
+		Payload:  a.translateExecutorResponse(ctx, prepared, pluginResp.Payload, false, nil),
+		Metadata: cloneAnyMap(pluginResp.Metadata),
+		Headers:  cloneHeader(pluginResp.Headers),
+	}
+	if finalize != nil {
+		finalResp, errFinalize := finalize(translatedResp)
+		if errFinalize != nil {
+			if reporter != nil {
+				reporter.PublishFailureWithDetail(ctx, detail, errFinalize)
+			}
+			return coreexecutor.Response{}, pluginResp.Attribution, errFinalize
+		}
+		translatedResp = finalResp
+	}
+
+	if reporter != nil {
 		reporter.Publish(ctx, detail)
 		reporter.EnsurePublished(ctx)
 	}
 
-	return coreexecutor.Response{
-		Payload:  a.translateExecutorResponse(ctx, prepared, pluginResp.Payload, false, nil),
-		Metadata: cloneAnyMap(pluginResp.Metadata),
-		Headers:  cloneHeader(pluginResp.Headers),
-	}, pluginResp.Attribution, nil
+	return translatedResp, pluginResp.Attribution, nil
 }
 
 func (a *executorAdapter) ExecuteStream(ctx context.Context, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (*coreexecutor.StreamResult, error) {
@@ -1261,8 +1318,47 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 		}
 		return nil, nil, errAvailable
 	}
+	if auth == nil {
+		if errGrant := a.validateHomeLocalExecutorGrant(ctx); errGrant != nil {
+			return nil, nil, errGrant
+		}
+	}
+	if opts.Alt == "responses/compact" || helps.HasResponsesCompactionTriggerRequest(req, opts) {
+		useHostCompaction, errCompactionMode := a.usesHostResponsesCompaction(req, opts)
+		if errCompactionMode != nil {
+			return nil, nil, errCompactionMode
+		}
+		if useHostCompaction {
+			if opts.Alt == "responses/compact" {
+				return nil, nil, &pluginCompactionStatusError{
+					code: http.StatusBadRequest,
+					msg:  "streaming not supported for /responses/compact",
+				}
+			}
+			return a.executeHostResponsesCompactionStream(ctx, auth, req, opts)
+		}
+	}
 
 	reporter := a.newUsageReporter(ctx, auth, req.Model)
+	streamCtx := ctx
+	var streamCollector *helps.PluginUsageMeasurementCollector
+	if reporter != nil {
+		// Isolate per-stream measurements so async streamBridge callbacks record
+		// accepted emit/close measurements before any failure or post-terminal abort.
+		streamCtx, streamCollector = helps.WithPluginUsageMeasurementCollector(ctx)
+	}
+
+	publishStreamSetupFailure := func(failureErr error) {
+		measurements := streamCollector.Finalize()
+		if reporter == nil {
+			return
+		}
+		if len(measurements) > 0 {
+			reporter.PublishFailureWithDetail(ctx, usage.Detail{Measurements: usage.MeasurementsPtr(measurements)}, failureErr)
+			return
+		}
+		reporter.PublishFailure(ctx, failureErr)
+	}
 
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -1274,17 +1370,15 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 				return
 			}
 			err = fmt.Errorf("plugin executor %s stream panic: %v", a.Identifier(), recovered)
-			if reporter != nil {
-				reporter.PublishFailure(ctx, err)
-			}
+			publishStreamSetupFailure(err)
 			return
 		}
 		if errLifecycle := a.homeExecutorLifecycleError(err); errLifecycle != nil {
 			err = errLifecycle
 			return
 		}
-		if err != nil && reporter != nil {
-			reporter.PublishFailure(ctx, err)
+		if err != nil {
+			publishStreamSetupFailure(err)
 		}
 	}()
 
@@ -1299,7 +1393,7 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 		reporter.StartResponseTTFT()
 	}
 
-	pluginReq := buildExecutorRequest(a.host, a.Identifier(), auth, prepared.req, prepared.opts)
+	pluginReq := buildExecutorRequestForCall(a.host, a.Identifier(), auth, prepared.req, prepared.opts, binaryAdapter(a.executor))
 	if auth == nil {
 		if errLocal := a.validateHomeLocalExecutorRequest(ctx, pluginReq); errLocal != nil {
 			return nil, nil, errLocal
@@ -1310,22 +1404,27 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 			return nil, nil, errAvailable
 		}
 	}
-	pluginResp, errExecuteStream := a.executor.ExecuteStream(ctx, pluginReq)
+	pluginResp, errExecuteStream := a.executor.ExecuteStream(streamCtx, pluginReq)
 	if errExecuteStream != nil {
 		return nil, nil, a.homeLocalExecutorError(ctx, errExecuteStream)
 	}
 
 	if reporter != nil {
 		reporter.ApplyPluginExecutorAttribution(a.pluginID, pluginResp.Attribution)
+		// Apply start-of-stream response measurements as defaults so any async
+		// emit/close callbacks that already ran before ExecuteStream returned win.
+		streamCollector.ObserveDefaults(a.pluginID, pluginResp.UsageMeasurements)
+	} else {
+		helps.ObservePluginUsageMeasurementDefaults(ctx, a.pluginID, pluginResp.UsageMeasurements)
 	}
-	chunks := a.observeAndTranslateExecutorStream(ctx, prepared, pluginResp.Chunks, reporter)
+	chunks := a.observeAndTranslateExecutorStream(streamCtx, prepared, pluginResp.Chunks, reporter, streamCollector)
 	return &coreexecutor.StreamResult{
 		Headers: cloneHeader(pluginResp.Headers),
 		Chunks:  chunks,
 	}, pluginResp.Attribution, nil
 }
 
-func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context, prepared preparedExecutorCall, in <-chan pluginapi.ExecutorStreamChunk, reporter *helps.UsageReporter) <-chan coreexecutor.StreamChunk {
+func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context, prepared preparedExecutorCall, in <-chan pluginapi.ExecutorStreamChunk, reporter *helps.UsageReporter, streamCollector *helps.PluginUsageMeasurementCollector) <-chan coreexecutor.StreamChunk {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1333,12 +1432,16 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 		out := make(chan coreexecutor.StreamChunk)
 		close(out)
 		if reporter != nil {
+			if measurements := streamCollector.Finalize(); len(measurements) > 0 {
+				reporter.Publish(ctx, usage.Detail{Measurements: usage.MeasurementsPtr(measurements)})
+			}
 			reporter.EnsurePublished(ctx)
 		}
 		return out
 	}
 	if reporter == nil {
-		return a.mapExecutorStreamChunks(ctx, a.translateExecutorStreamChunks(ctx, prepared, in))
+		tappedIn := a.tapExecutorStreamMeasurements(ctx, in)
+		return a.mapExecutorStreamChunks(ctx, a.translateExecutorStreamChunks(ctx, prepared, tappedIn))
 	}
 
 	observedIn := make(chan pluginapi.ExecutorStreamChunk)
@@ -1351,6 +1454,12 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 		publishOnce sync.Once
 	)
 
+	attachCollectedMeasurements := func() {
+		if measurements := streamCollector.Finalize(); len(measurements) > 0 {
+			streamUsage.ObserveMeasurements(measurements)
+		}
+	}
+
 	publishFailure := func(err error) {
 		publishOnce.Do(func() {
 			mu.Lock()
@@ -1358,6 +1467,7 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 				helps.ObservePluginExecutorStreamUsage(prepared.outputFormat.String(), lineBuffer, &streamUsage)
 				lineBuffer = nil
 			}
+			attachCollectedMeasurements()
 			published := streamUsage.PublishFailure(ctx, reporter, err)
 			mu.Unlock()
 			if !published {
@@ -1388,6 +1498,7 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 			if finalErr != nil {
 				if terminalDelivered && errors.Is(finalErr, context.Canceled) {
 					mu.Lock()
+					attachCollectedMeasurements()
 					published := streamUsage.Publish(ctx, reporter)
 					mu.Unlock()
 					if !published {
@@ -1396,6 +1507,7 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 					return
 				}
 				mu.Lock()
+				attachCollectedMeasurements()
 				published := streamUsage.PublishFailure(ctx, reporter, finalErr)
 				mu.Unlock()
 				if !published {
@@ -1405,6 +1517,7 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 				return
 			}
 			mu.Lock()
+			attachCollectedMeasurements()
 			published := streamUsage.Publish(ctx, reporter)
 			mu.Unlock()
 			if !published {
@@ -1425,6 +1538,9 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 				if !ok {
 					return
 				}
+				if len(chunk.UsageMeasurements) > 0 {
+					streamCollector.Observe(a.pluginID, chunk.UsageMeasurements)
+				}
 				if chunk.Err != nil {
 					mu.Lock()
 					if streamErr == nil {
@@ -1438,6 +1554,9 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 					case <-ctx.Done():
 						return
 					}
+					continue
+				}
+				if len(chunk.Payload) == 0 && len(chunk.UsageMeasurements) > 0 {
 					continue
 				}
 
@@ -1475,11 +1594,19 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 
 	translatedOut := a.translateExecutorStreamChunks(ctx, prepared, observedIn)
 	out := make(chan coreexecutor.StreamChunk)
+	stopDeliverySupport := usage.SupportStreamDelivery(ctx)
 	go func() {
 		var terminalDelivered bool
 		var terminalBuf []byte
 		defer func() {
+			defer stopDeliverySupport()
 			exitCtxErr := ctx.Err()
+			if !terminalDelivered {
+				// Release delivery support before closing out so a subsequent
+				// AuthManager retry onto an executor without early cancellation
+				// does not inherit StreamDeliverySupported from an abandoned attempt.
+				stopDeliverySupport()
+			}
 			// Close out before WaitStreamDelivery so downstream consumers observe EOF
 			// and can acknowledge delivery without deadlocking.
 			close(out)
@@ -1496,80 +1623,30 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 					return
 				}
 				mapped = coreexecutor.StreamChunk{
-					Payload: bytes.Clone(chunk.Payload),
+					Payload: adapterBody(chunk.Payload, a.executor),
 					Err:     a.homeLocalExecutorError(ctx, chunk.Err),
 				}
 			}
+			if mapped.Err != nil {
+				// Release delivery support before sending the error chunk so an immediate
+				// AuthManager retry onto an executor without early cancellation cannot
+				// transiently observe StreamDeliverySupported == true.
+				stopDeliverySupport()
+			}
+			chunkIsTerminal := mapped.Err == nil && len(mapped.Payload) > 0 && !terminalDelivered &&
+				helps.ObservePluginExecutorTerminalChunk(mapped.Payload, &terminalBuf)
 			select {
 			case <-ctx.Done():
 				return
 			case out <- mapped:
-				if mapped.Err == nil && len(mapped.Payload) > 0 && !terminalDelivered {
-					if observePluginExecutorTerminalChunk(mapped.Payload, &terminalBuf) {
-						terminalDelivered = true
-						terminalBuf = nil
-					}
+				if chunkIsTerminal {
+					terminalDelivered = true
+					terminalBuf = nil
 				}
 			}
 		}
 	}()
 	return out
-}
-
-func observePluginExecutorTerminalChunk(payload []byte, lineBuf *[]byte) bool {
-	if len(payload) == 0 {
-		return false
-	}
-	if lineBuf == nil || (len(*lineBuf) == 0 && payload[len(payload)-1] == '\n') {
-		return isPluginExecutorTerminalChunk(payload)
-	}
-	*lineBuf = append(*lineBuf, payload...)
-	for {
-		idx := bytes.IndexByte(*lineBuf, '\n')
-		if idx < 0 {
-			break
-		}
-		line := (*lineBuf)[:idx+1]
-		*lineBuf = (*lineBuf)[idx+1:]
-		if isPluginExecutorTerminalChunk(line) {
-			return true
-		}
-	}
-	if len(*lineBuf) > 0 {
-		if jsonBytes := helps.ExtractStreamJSONPayload(*lineBuf); len(jsonBytes) > 0 && ojson.ValidBytes(jsonBytes) {
-			matched := isPluginExecutorTerminalChunk(*lineBuf)
-			*lineBuf = nil
-			return matched
-		}
-		const maxTerminalLineBuf = 1 << 20
-		if len(*lineBuf) > maxTerminalLineBuf {
-			*lineBuf = nil
-		}
-	}
-	return false
-}
-
-func isPluginExecutorTerminalChunk(chunk []byte) bool {
-	if helps.IsGeminiTerminalStreamChunk(chunk) {
-		return true
-	}
-	for _, line := range bytes.Split(chunk, []byte("\n")) {
-		payload := helps.JSONPayload(line)
-		if len(payload) == 0 {
-			continue
-		}
-		for _, field := range []string{"type", "event_type"} {
-			switch ojson.GetBytesNoCopy(payload, field).String() {
-			case "interaction.complete", "interaction.completed", "interaction.done":
-				return true
-			}
-		}
-		switch ojson.GetBytesNoCopy(payload, "interaction.status").String() {
-		case "completed", "incomplete":
-			return true
-		}
-	}
-	return false
 }
 
 func (a *executorAdapter) Refresh(ctx context.Context, auth *coreauth.Auth) (refreshed *coreauth.Auth, err error) {
@@ -1670,6 +1747,11 @@ func (a *executorAdapter) CountTokens(ctx context.Context, auth *coreauth.Auth, 
 		}
 		return coreexecutor.Response{}, errAvailable
 	}
+	if auth == nil {
+		if errGrant := a.validateHomeLocalExecutorGrant(ctx); errGrant != nil {
+			return coreexecutor.Response{}, errGrant
+		}
+	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			a.host.fusePlugin(a.pluginID, "Executor.CountTokens", recovered)
@@ -1687,7 +1769,7 @@ func (a *executorAdapter) CountTokens(ctx context.Context, auth *coreauth.Auth, 
 	if errPrepare != nil {
 		return coreexecutor.Response{}, errPrepare
 	}
-	pluginReq := buildExecutorRequest(a.host, a.Identifier(), auth, prepared.req, prepared.opts)
+	pluginReq := buildExecutorRequestForCall(a.host, a.Identifier(), auth, prepared.req, prepared.opts, binaryAdapter(a.executor))
 	if auth == nil {
 		if errLocal := a.validateHomeLocalExecutorRequest(ctx, pluginReq); errLocal != nil {
 			return coreexecutor.Response{}, errLocal
@@ -1782,7 +1864,7 @@ func (a *executorAdapter) HttpRequest(ctx context.Context, auth *coreauth.Auth, 
 		Method:       req.Method,
 		URL:          req.URL.String(),
 		Headers:      cloneHeader(req.Header),
-		Body:         bytes.Clone(body),
+		Body:         adapterBody(body, a.executor),
 		StorageJSON:  storageJSONFromAuth(auth),
 		Metadata:     cloneAnyMap(authMetadata(auth)),
 		Attributes:   authAttributes(auth),
@@ -1799,13 +1881,16 @@ func (a *executorAdapter) HttpRequest(ctx context.Context, auth *coreauth.Auth, 
 		StatusCode: status,
 		Status:     fmt.Sprintf("%d %s", status, http.StatusText(status)),
 		Header:     cloneHeader(pluginResp.Headers),
-		Body:       io.NopCloser(bytes.NewReader(bytes.Clone(pluginResp.Body))),
+		Body:       io.NopCloser(bytes.NewReader(adapterBody(pluginResp.Body, a.executor))),
 		Request:    req,
 	}
 	return resp, nil
 }
 
 func buildExecutorRequest(host *Host, provider string, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) pluginapi.ExecutorRequest {
+	return buildExecutorRequestForCall(host, provider, auth, req, opts, false)
+}
+func buildExecutorRequestForCall(host *Host, provider string, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options, binary bool) pluginapi.ExecutorRequest {
 	return pluginapi.ExecutorRequest{
 		AuthID:          authID(auth),
 		AuthProvider:    authProvider(auth),
@@ -1815,9 +1900,9 @@ func buildExecutorRequest(host *Host, provider string, auth *coreauth.Auth, req 
 		Alt:             opts.Alt,
 		Headers:         cloneHeader(opts.Headers),
 		Query:           cloneValues(opts.Query),
-		OriginalRequest: bytes.Clone(opts.OriginalRequest),
+		OriginalRequest: bodyForCall(opts.OriginalRequest, binary, true),
 		SourceFormat:    opts.SourceFormat.String(),
-		Payload:         bytes.Clone(req.Payload),
+		Payload:         bodyForCall(req.Payload, binary, true),
 		Metadata:        mergeExecutorMetadata(req.Metadata, opts.Metadata),
 		StorageJSON:     storageJSONFromAuth(auth),
 		AuthMetadata:    cloneAnyMap(authMetadata(auth)),
@@ -1864,6 +1949,38 @@ func mergeExecutorMetadata(reqMetadata, optsMetadata map[string]any) map[string]
 	return merged
 }
 
+func (a *executorAdapter) tapExecutorStreamMeasurements(ctx context.Context, in <-chan pluginapi.ExecutorStreamChunk) <-chan pluginapi.ExecutorStreamChunk {
+	if in == nil {
+		return nil
+	}
+	out := make(chan pluginapi.ExecutorStreamChunk)
+	go func() {
+		defer close(out)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case chunk, ok := <-in:
+				if !ok {
+					return
+				}
+				if len(chunk.UsageMeasurements) > 0 {
+					helps.ObservePluginUsageMeasurements(ctx, a.pluginID, chunk.UsageMeasurements)
+				}
+				if chunk.Err == nil && len(chunk.Payload) == 0 && len(chunk.UsageMeasurements) > 0 {
+					continue
+				}
+				select {
+				case out <- chunk:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}()
+	return out
+}
+
 func (a *executorAdapter) mapExecutorStreamChunks(ctx context.Context, in <-chan pluginapi.ExecutorStreamChunk) <-chan coreexecutor.StreamChunk {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1885,7 +2002,7 @@ func (a *executorAdapter) mapExecutorStreamChunks(ctx context.Context, in <-chan
 					return
 				}
 				mapped = coreexecutor.StreamChunk{
-					Payload: bytes.Clone(chunk.Payload),
+					Payload: adapterBody(chunk.Payload, a.executor),
 					Err:     a.homeLocalExecutorError(ctx, chunk.Err),
 				}
 			}

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -20,14 +21,31 @@ import (
 type codexCompactionSummaryContextKey struct{}
 
 type codexCompactionSummaryState struct {
-	baseModel string
+	provider       string
+	baseModel      string
+	compactionOpts cliproxyexecutor.Options
+	decision       cliproxyexecutor.CompactionHookResponse
 }
 
-func withCodexCompactionSummary(ctx context.Context, baseModel string) context.Context {
+func withCodexCompactionSummary(ctx context.Context, provider, baseModel string, compactionOpts cliproxyexecutor.Options, decision cliproxyexecutor.CompactionHookResponse) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, codexCompactionSummaryContextKey{}, &codexCompactionSummaryState{baseModel: baseModel})
+	decisionCopy := decision
+	decisionCopy.Headers = decision.Headers.Clone()
+	return context.WithValue(ctx, codexCompactionSummaryContextKey{}, &codexCompactionSummaryState{
+		provider:       provider,
+		baseModel:      baseModel,
+		compactionOpts: compactionOpts,
+		decision:       decisionCopy,
+	})
+}
+
+func withoutCodexCompactionSummary(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, codexCompactionSummaryContextKey{}, (*codexCompactionSummaryState)(nil))
 }
 
 func codexCompactionSummaryStateFromContext(ctx context.Context) *codexCompactionSummaryState {
@@ -83,15 +101,15 @@ func validateCodexLocalCompactionSource(ctx context.Context, payload []byte) err
 	return nil
 }
 
-func (e *CodexExecutor) expandCodexResponsesCompaction(auth *cliproxyauth.Auth, req *cliproxyexecutor.Request, opts *cliproxyexecutor.Options, baseModel string) (bool, error) {
+func (e *CodexExecutor) expandCodexResponsesCompaction(ctx context.Context, auth *cliproxyauth.Auth, req *cliproxyexecutor.Request, opts *cliproxyexecutor.Options, baseModel string) (bool, error) {
 	if req == nil || opts == nil {
 		return false, nil
 	}
 	isCompat := e.resolveCodexModelIsCompat(auth, *req, baseModel)
 	if isCompat && opts.SourceFormat == sdktranslator.FormatOpenAIResponse && opts.Alt != "responses/compact" {
-		return true, helps.ExpandResponsesCompactionCapsules(req, opts, e.Identifier())
+		return true, helps.ExpandResponsesCompactionCapsulesWithContext(ctx, req, opts, e.Identifier())
 	}
-	return isCompat, helps.ExpandRecognizedResponsesCompactionCapsules(req, opts)
+	return isCompat, helps.ExpandRecognizedResponsesCompactionCapsulesWithContext(ctx, req, opts, e.Identifier())
 }
 
 func (e *CodexExecutor) shouldCompactCompatResponsesTrigger(isCompat bool, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) bool {
@@ -99,21 +117,50 @@ func (e *CodexExecutor) shouldCompactCompatResponsesTrigger(isCompat bool, req c
 }
 
 func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
+	ctx = e.withCodexExtraUserAgents(ctx)
+	if codexvideo.File(ctx) == nil {
+		return e.executeTurn(ctx, auth, req, opts, nil)
+	}
+	// Bind upload, viewing and inference to this exact OAuth selection. In
+	// particular, never forward a video to a configured OpenAI-compatible URL.
+	if !cliproxyauth.SupportsCodexVideo(ctx, auth, opts.Headers) || opts.SourceFormat != sdktranslator.FormatOpenAIResponse {
+		return resp, codexvideo.ErrUnsupported
+	}
+	token, _ := codexCredsForRequest(ctx, auth, opts.Headers)
+	account, _ := auth.Metadata["account_id"].(string)
+	if strings.TrimSpace(token) == "" || strings.TrimSpace(account) == "" {
+		return resp, codexvideo.ErrUnsupported
+	}
+	remote := codexvideo.Remote{Client: helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0), Token: token, AccountID: account}
+	payload, err := codexvideo.Run(ctx, req.Payload, remote, func(body []byte, video *codexvideo.Turn) ([]byte, error) {
+		req.Payload, opts.OriginalRequest = body, body
+		turn, errTurn := e.executeTurn(ctx, auth, req, opts, video)
+		resp = turn
+		return turn.Payload, errTurn
+	})
+	if err != nil {
+		return cliproxyexecutor.Response{}, err
+	}
+	resp.Payload = payload
+	return resp, nil
+}
+
+func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, video *codexvideo.Turn) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	ctx = helps.WithCodexCommentaryPolicy(ctx, e.cfg)
 	if opts.Alt == "responses/compact" {
 		return e.executeCompact(ctx, auth, req, opts)
 	}
 	if isCodexOpenAIImageRequest(opts) {
-		if errExpand := helps.ExpandRecognizedResponsesCompactionCapsules(&req, &opts); errExpand != nil {
-			return resp, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+		if errExpand := helps.ExpandRecognizedResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
+			return resp, compactionExpandError(errExpand)
 		}
 		return e.executeOpenAIImage(ctx, auth, req, opts)
 	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	isCompat, errExpand := e.expandCodexResponsesCompaction(auth, &req, &opts, baseModel)
+	isCompat, errExpand := e.expandCodexResponsesCompaction(ctx, auth, &req, &opts, baseModel)
 	if errExpand != nil {
-		return resp, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+		return resp, compactionExpandError(errExpand)
 	}
 	if !codexCompactionSummaryFromContext(ctx) && e.shouldCompactCompatResponsesTrigger(isCompat, req, opts) {
 		return e.executeCodexResponsesCompaction(ctx, auth, req, opts)
@@ -152,6 +199,10 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		originalTranslated = helps.PreserveCodexOpenAIResponsesInclude(originalTranslated, originalPayload, from)
 		helps.PreserveCodexOpenAIResponsesIncludeDoc(doc, req.Payload, from)
 	}
+	if shouldNormalizeCodexInputAudioToDataURL(ctx, auth, baseURL, opts.Headers) {
+		originalTranslated = helps.NormalizeCodexInputAudio(originalTranslated)
+		helps.NormalizeCodexInputAudioDoc(doc)
+	}
 	normalizeCodexOutputBudgetDoc(doc)
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 
@@ -163,12 +214,18 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 	helps.SetBoolIfDifferentDoc(doc, "stream", true)
 	_ = doc.Delete("previous_response_id")
-	_ = doc.Delete("generate")
-	if !codexAllowsPromptCacheRetention(ctx, auth, baseURL, opts.Headers) {
-		_ = doc.Delete("prompt_cache_retention")
+	var savedCacheRetention any
+	keepCacheRetention := false
+	if codexAllowsPromptCacheRetention(ctx, auth, baseURL, opts.Headers) {
+		if r := doc.Get("prompt_cache_retention"); r.Exists() {
+			savedCacheRetention = r.Value()
+			keepCacheRetention = true
+		}
 	}
-	_ = doc.Delete("safety_identifier")
-	_ = doc.Delete("stream_options")
+	normalizeCodexHTTPOptionsDoc(doc, false)
+	if keepCacheRetention {
+		_ = doc.Set("prompt_cache_retention", savedCacheRetention)
+	}
 	useSIWC := codexUseSIWCForRequest(ctx, auth, opts.Headers)
 	instructionsResult := ojson.GetBytesNoCopy(req.Payload, "instructions")
 	hasExplicitInstructions := instructionsResult.Exists() && strings.TrimSpace(instructionsResult.String()) != ""
@@ -178,7 +235,7 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	}
 	if !useSIWC {
 		normalizeCodexInstructionsDoc(doc, helps.IsNativeCodexRequest(req.Payload, opts))
-		if !isCompactionSummary && (e.cfg == nil || e.cfg.DisableImageGeneration == config.DisableImageGenerationOff) {
+		if video == nil && !isCompactionSummary && helps.ResolveCodexDisableImageGenerationMode(e.cfg, auth) == config.DisableImageGenerationOff {
 			checkModel := req.Model
 			if strings.TrimSpace(checkModel) == "" {
 				checkModel = baseModel
@@ -191,7 +248,9 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	} else {
 		applyCodexSIWCRequestBodyRulesDoc(doc, hasExplicitInstructions, cliproxyexecutor.Options{KeepTopLevelEffort: thinking.HasThinkingSuffix(req.Model)})
 	}
-	normalizeCodexParallelToolCallsDoc(doc, opts.Headers)
+	if video == nil {
+		normalizeCodexParallelToolCallsDoc(doc, opts.Headers)
+	}
 	helps.NormalizeCodexToolSchemasDoc(doc)
 	optimizeMultiAgentV2 := helps.OptimizeCodexMultiAgentV2RequestForAuthDoc(doc, ctx, opts.Headers, e.cfg, auth, isCompat)
 	replayScope, _, errReplay := applyCodexReasoningReplayCacheRequiredDoc(ctx, from, req, opts, doc)
@@ -234,11 +293,27 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		authLabel = auth.Label
 		authType, authValue = auth.AccountInfo()
 	}
+	var logBody []byte
+	if video != nil {
+		// Custom auth headers and model overrides must not move frames to another account.
+		account, _ := auth.Metadata["account_id"].(string)
+		if httpReq.Host != "chatgpt.com" || httpReq.Header.Get("Authorization") != "Bearer "+strings.TrimSpace(apiKey) ||
+			httpReq.Header.Get("ChatGPT-Account-ID") != strings.TrimSpace(account) {
+			return resp, codexvideo.ErrUnsupported
+		}
+		if errPrepare := video.Prepare(ctx, doc); errPrepare != nil {
+			return resp, errPrepare
+		}
+		// The uncompressed retry clones the verified headers. Do not reapply overrides.
+		prepareHeaders = nil
+	} else {
+		logBody = sessionInstructions.LogBody(upstreamBody)
+	}
 	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
 		URL:       url,
 		Method:    http.MethodPost,
 		Headers:   httpReq.Header.Clone(),
-		Body:      sessionInstructions.LogBody(upstreamBody),
+		Body:      logBody,
 		Provider:  e.Identifier(),
 		AuthID:    authID,
 		AuthLabel: authLabel,
@@ -247,6 +322,9 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	})
 	httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
+	if video != nil {
+		httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 	httpResp, err := doCodexRequest(httpClient, httpReq, upstreamBody, prepareHeaders, nil)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
@@ -357,7 +435,7 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 				}
 				return cliproxyexecutor.Response{}, err
 			}
-			compactedPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummary(summaryState.baseModel, out)
+			compactedPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummaryWithHooks(withoutCodexCompactionSummary(ctx), summaryState.provider, req.Model, summaryState.baseModel, summaryState.compactionOpts, summaryState.decision, out)
 			if errBuild != nil {
 				err = statusErr{code: http.StatusBadGateway, msg: errBuild.Error()}
 				if hasDetail {
@@ -373,7 +451,10 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 				reporter.EnsurePublished(ctx)
 			}
 			publishCodexImageToolUsageWithOutputItems(ctx, reporter, body, completedData, outputItemsByIndex, outputItemsFallback)
-			resp = cliproxyexecutor.Response{Payload: compactedPayload, Headers: httpResp.Header.Clone()}
+			resp = cliproxyexecutor.Response{
+				Payload: compactedPayload,
+				Headers: helps.MergeCompactionHeaders(httpResp.Header.Clone(), summaryState.decision.Headers),
+			}
 			return resp, nil
 		}
 		if hasDetail {
@@ -402,7 +483,18 @@ func (e *CodexExecutor) executeCodexResponsesCompaction(ctx context.Context, aut
 		return resp, errValidate
 	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	summaryPayload := helps.PrepareAntigravityCompactionSummaryPayload(sourcePayload, baseModel)
+	decision := helps.EvaluatePluginCompaction(ctx, e.Identifier(), req, opts, baseModel, sourcePayload)
+	if errReject := helps.PluginCompactionRejectionError(decision); errReject != nil {
+		return resp, errReject
+	}
+	if helps.PluginCompactionHasTakeover(decision) {
+		return helps.BuildPluginCompactionResponse(ctx, nil, auth, e.Identifier(), req, opts, baseModel, decision)
+	}
+
+	summaryPayload, errPrep := helps.PreparePluginOrDefaultCompactionSummaryPayload(sourcePayload, baseModel, decision, false)
+	if errPrep != nil {
+		return resp, statusErr{code: http.StatusBadRequest, msg: errPrep.Error()}
+	}
 	summaryReq := req
 	summaryReq.Payload = summaryPayload
 	summaryOpts := opts
@@ -411,8 +503,9 @@ func (e *CodexExecutor) executeCodexResponsesCompaction(ctx context.Context, aut
 	summaryOpts.OriginalRequest = nil
 	summaryOpts.SourceFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
+	summaryOpts.CompactionHooks = nil
 
-	return e.Execute(withCodexCompactionSummary(ctx, baseModel), auth, summaryReq, summaryOpts)
+	return e.Execute(withCodexCompactionSummary(ctx, e.Identifier(), baseModel, opts, decision), auth, summaryReq, summaryOpts)
 }
 
 func (e *CodexExecutor) executeCodexResponsesCompactionStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
@@ -441,8 +534,8 @@ func (e *CodexExecutor) executeCodexResponsesCompactionStream(ctx context.Contex
 }
 
 func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
-	if errExpand := helps.ExpandRecognizedResponsesCompactionCapsules(&req, &opts); errExpand != nil {
-		return resp, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+	if errExpand := helps.ExpandRecognizedResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
+		return resp, compactionExpandError(errExpand)
 	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 
@@ -474,6 +567,10 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 	originalTranslated = helps.SetStringIfDifferent(originalTranslated, "model", baseModel)
 
 	doc := ojson.NewDoc(body)
+	if shouldNormalizeCodexInputAudioToDataURL(ctx, auth, baseURL, opts.Headers) {
+		originalTranslated = helps.NormalizeCodexInputAudio(originalTranslated)
+		helps.NormalizeCodexInputAudioDoc(doc)
+	}
 	if err = helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged); err != nil {
 		return resp, err
 	}

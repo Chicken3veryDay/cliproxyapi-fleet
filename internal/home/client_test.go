@@ -551,7 +551,7 @@ func TestNewLifetimePreservesClusterFailoverState(t *testing.T) {
 }
 
 func TestEnsureClientsWaitsForPreviousTargetClose(t *testing.T) {
-	client := New(config.HomeConfig{Enabled: true, Host: "next.example.com", Port: 8327})
+	client := New(config.HomeConfig{Enabled: true, Host: "127.0.0.1", Port: 8327})
 	closing := make(chan struct{})
 	client.closing = closing
 	done := make(chan error, 1)
@@ -1611,15 +1611,16 @@ func readRedisCommand(reader *bufio.Reader) ([]string, error) {
 }
 
 func TestModelsRequestSerializationCarriesCredentials(t *testing.T) {
-	req := modelsRequest{
-		Type:    "models",
-		Headers: headersToLowerMap(http.Header{"Authorization": {"Bearer test-key"}}),
-		Query:   queryToLowerMap(url.Values{"key": {"gemini-key"}}),
-	}
-
-	raw, err := json.Marshal(&req)
+	client, _ := newRedisCommandTestClient(t, func(args []string) string {
+		if len(args) == 2 && strings.EqualFold(args[0], "GET") {
+			return fmt.Sprintf("$%d\r\n%s\r\n", len(args[1]), args[1])
+		}
+		return "-ERR unexpected command\r\n"
+	})
+	raw, err := client.GetModels(t.Context(), http.Header{"Authorization": {"Bearer test-key"}},
+		url.Values{"key": {"gemini-key"}, "client_version": {"pi", "cpa"}})
 	if err != nil {
-		t.Fatalf("marshal models request: %v", err)
+		t.Fatalf("get models: %v", err)
 	}
 
 	var payload map[string]any
@@ -1642,6 +1643,9 @@ func TestModelsRequestSerializationCarriesCredentials(t *testing.T) {
 	}
 	if query["key"] != "gemini-key" {
 		t.Fatalf("query.key = %v, want gemini-key", query["key"])
+	}
+	if query["client_version"] != "pi" {
+		t.Fatalf("query.client_version = %v, want pi", query["client_version"])
 	}
 }
 
@@ -2396,10 +2400,14 @@ func TestRunConfigSubscriberLifetimeRebuildsFreshCommandPoolBeforeReady(t *testi
 			return "+OK\r\n"
 		}
 	})
+	// Test the probe/ready ordering without racing a short heartbeat expiry.
+	client.testOperationTimeout = homeRedisOperationTimeout
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	var bootstrap *redis.Client
 	var freshCommandClient *redis.Client
-	ready := make(chan struct{}, 1)
-	errRun := client.RunConfigSubscriberLifetime(context.Background(), func([]byte) error {
+	var probedBeforeReady bool
+	errRun := client.RunConfigSubscriberLifetime(ctx, func([]byte) error {
 		client.mu.Lock()
 		bootstrap = client.cmd
 		client.mu.Unlock()
@@ -2408,20 +2416,16 @@ func TestRunConfigSubscriberLifetimeRebuildsFreshCommandPoolBeforeReady(t *testi
 		client.mu.Lock()
 		freshCommandClient = client.cmd
 		client.mu.Unlock()
-		ready <- struct{}{}
+		probedBeforeReady = findRedisCommand(commands.All(), "PING") != nil
+		cancel()
 	})
-	if errRun == nil {
-		t.Fatal("RunConfigSubscriberLifetime() error = nil after heartbeat loss")
-	}
-	select {
-	case <-ready:
-	default:
-		t.Fatalf("RunConfigSubscriberLifetime() did not invoke onReady: %v", errRun)
+	if !errors.Is(errRun, context.Canceled) {
+		t.Fatalf("subscriber did not stop on readiness: %v", errRun)
 	}
 	if bootstrap == nil || freshCommandClient == nil || freshCommandClient == bootstrap {
 		t.Fatalf("command pools bootstrap=%p fresh=%p, want distinct non-nil pools", bootstrap, freshCommandClient)
 	}
-	if got := findRedisCommand(commands.All(), "PING"); got == nil {
+	if !probedBeforeReady {
 		t.Fatalf("commands = %#v, want fresh command PING before onReady", commands.All())
 	}
 }

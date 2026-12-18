@@ -18,19 +18,21 @@ func (c *Client) SchedulerProtocol() int {
 	return int(c.schedulerProtocol.Load())
 }
 
-func (c *Client) SupportsCopilotDecisions() bool {
-	return c != nil && c.copilotDecisions.Load()
+func (c *Client) SupportsDecisions() bool {
+	return c != nil && c.decisions.Load()
 }
 
 func (c *Client) updateSchedulerProtocol(raw []byte) error {
 	var features struct {
 		SchedulerProtocol int64 `yaml:"home-scheduler-protocol"`
-		CopilotDecisions  bool  `yaml:"home-copilot-decisions"`
+		HeartbeatProtocol int   `yaml:"home-heartbeat-protocol"`
+		Decisions         bool  `yaml:"home-decisions"`
 	}
 	if errDecode := yaml.Unmarshal(raw, &features); errDecode != nil {
 		return fmt.Errorf("home: decode scheduler capabilities: %w", errDecode)
 	}
-	c.copilotDecisions.Store(features.CopilotDecisions)
+	c.decisions.Store(features.Decisions)
+	c.clientHeartbeat.Store(features.HeartbeatProtocol == 1)
 	c.schedulerProtocol.Store(features.SchedulerProtocol)
 	return nil
 }

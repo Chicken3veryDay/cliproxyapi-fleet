@@ -737,22 +737,22 @@ func TestShouldAttemptAntigravityCreditsFallback_GatesNonQuotaErrors(t *testing.
 			want: true,
 		},
 		{
-			name: "reject_plain_quota_exhausted_429_terminal_policy_stop",
+			name: "allow_plain_quota_exhausted_429",
 			err:  &Error{HTTPStatus: http.StatusTooManyRequests, Message: "quota exhausted"},
-			want: false,
+			want: true,
 		},
 		{
-			name: "reject_resource_exhausted_check_quota_429_terminal_policy_stop",
+			name: "allow_resource_exhausted_check_quota_429",
 			err:  issue7658StatusErr{status: http.StatusTooManyRequests, msg: `{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}`},
-			want: false,
+			want: true,
 		},
 		{
-			name: "reject_google_quota_exhausted_429_terminal_policy_stop",
+			name: "allow_google_quota_exhausted_429",
 			err: issue7658StatusErr{
 				status: http.StatusTooManyRequests,
 				msg:    `{"error":{"code":429,"message":"You have exhausted your quota.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`,
 			},
-			want: false,
+			want: true,
 		},
 		{
 			name: "reject_google_insufficient_g1_credits_429",
@@ -1173,7 +1173,7 @@ func TestAntigravityCreditsExecute_BareValidationRequiredStopsWithoutRules(t *te
 			}
 		})
 
-		t.Run(mode+"/validation_required_beats_continue_rule", func(t *testing.T) {
+		t.Run(mode+"/validation_required_continue_rule_overrides", func(t *testing.T) {
 			cfg := &internalconfig.Config{
 				OAuthRequestScopedErrors: map[string][]internalconfig.RequestScopedErrorRule{
 					"antigravity": {
@@ -1204,17 +1204,30 @@ func TestAntigravityCreditsExecute_BareValidationRequiredStopsWithoutRules(t *te
 
 			ctx := WithAntigravityCredits(context.Background())
 			req := cliproxyexecutor.Request{Model: model}
+			var payload []byte
 			var errRun error
 			if stream {
-				_, errRun = manager.ExecuteStream(ctx, []string{"antigravity"}, req, cliproxyexecutor.Options{Stream: true})
+				var res *cliproxyexecutor.StreamResult
+				res, errRun = manager.ExecuteStream(ctx, []string{"antigravity"}, req, cliproxyexecutor.Options{Stream: true})
+				if errRun == nil {
+					for chunk := range res.Chunks {
+						if chunk.Err != nil {
+							errRun = chunk.Err
+							break
+						}
+						payload = append(payload, chunk.Payload...)
+					}
+				}
 			} else {
-				_, errRun = manager.Execute(ctx, []string{"antigravity"}, req, cliproxyexecutor.Options{})
+				var resp cliproxyexecutor.Response
+				resp, errRun = manager.Execute(ctx, []string{"antigravity"}, req, cliproxyexecutor.Options{})
+				payload = resp.Payload
 			}
-			if statusCodeFromError(errRun) != http.StatusForbidden || errRun.Error() != "VALIDATION_REQUIRED" {
-				t.Errorf("error = %v, want original forbidden response", errRun)
+			if errRun != nil || string(payload) != "ok-"+authIDs[1] {
+				t.Errorf("result = (%q, %v), want (%q, nil)", string(payload), errRun, "ok-"+authIDs[1])
 			}
-			if calls := exec.CreditsCalls(); len(calls) != 1 || calls[0] != authIDs[0] {
-				t.Errorf("credits calls = %v, want [%s]", calls, authIDs[0])
+			if calls := exec.CreditsCalls(); len(calls) != 2 || calls[0] != authIDs[0] || calls[1] != authIDs[1] {
+				t.Errorf("credits calls = %v, want [%s %s]", calls, authIDs[0], authIDs[1])
 			}
 			if calls := exec.NormalCalls(); len(calls) != 0 {
 				t.Errorf("calls without billing authorization = %v, want none", calls)
@@ -1266,9 +1279,9 @@ func TestShouldAttemptAntigravityCreditsFallback_PlainTextRateLimitCounterexampl
 			want: false,
 		},
 		{
-			name: "reject_plain_quota_exhausted_long_reset_terminal_policy_stop",
+			name: "allow_plain_quota_exhausted_long_reset",
 			err:  &Error{HTTPStatus: http.StatusTooManyRequests, Message: "QUOTA_EXHAUSTED: Resets in 140h36m"},
-			want: false,
+			want: true,
 		},
 		{
 			name: "reject_plain_unable_to_check_quota",
@@ -1276,9 +1289,9 @@ func TestShouldAttemptAntigravityCreditsFallback_PlainTextRateLimitCounterexampl
 			want: false,
 		},
 		{
-			name: "reject_json_daily_quota_exhausted_message_only_terminal_policy_stop",
+			name: "allow_json_daily_quota_exhausted_message_only",
 			err:  &Error{HTTPStatus: http.StatusTooManyRequests, Message: `{"error":{"code":429,"message":"daily quota exhausted"}}`},
-			want: false,
+			want: true,
 		},
 		{
 			name: "reject_json_metadata_note_quota_exhausted",
@@ -1291,13 +1304,13 @@ func TestShouldAttemptAntigravityCreditsFallback_PlainTextRateLimitCounterexampl
 			want: false,
 		},
 		{
-			name: "reject_json_structured_rate_limit_exceeded_code_with_quota_exceeded_message",
+			name: "allow_json_structured_rate_limit_exceeded_code_with_long_retry_after",
 			err: issue7658StatusErr{
 				status:     http.StatusTooManyRequests,
 				msg:        `{"error":{"code":"rate_limit_exceeded","message":"Quota exceeded"}}`,
 				retryAfter: &longTenMin,
 			},
-			want: false,
+			want: true,
 		},
 		{
 			name: "reject_json_quota_code_with_rate_limit_type_despite_quota_message",

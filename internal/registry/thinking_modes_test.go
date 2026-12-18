@@ -2,24 +2,15 @@ package registry
 
 import (
 	"testing"
-
-	"github.com/MoeForge/moego/ojson"
 )
 
 func TestModelsCatalogLoadsThinkingModes(t *testing.T) {
 	t.Cleanup(func() {
-		if errLoad := loadModelsFromBytes(embeddedModelsJSON, "embed"); errLoad != nil {
+		if _, errLoad := publishCatalogBytes(embeddedModelsJSON); errLoad != nil {
 			t.Fatalf("restore embedded catalog: %v", errLoad)
 		}
 	})
-	doc := ojson.NewDoc(embeddedModelsJSON)
-	entry := `{"id":"gpt-6.3-astra","object":"model","owned_by":"openai","type":"openai","display_name":"GPT-6.3 Astra","thinking":{"levels":["low","medium","high","xhigh","max"],"modes":["ultra","persistent"]}}`
-	for _, section := range []string{"codex-plus", "codex-pro"} {
-		if errSet := doc.SetRaw(section+".-1", entry); errSet != nil {
-			t.Fatalf("append %s catalog entry: %v", section, errSet)
-		}
-	}
-	if errLoad := loadModelsFromBytes(doc.Bytes(), "test"); errLoad != nil {
+	if _, errLoad := publishCatalogBytes(embeddedModelsJSON); errLoad != nil {
 		t.Fatalf("load catalog: %v", errLoad)
 	}
 

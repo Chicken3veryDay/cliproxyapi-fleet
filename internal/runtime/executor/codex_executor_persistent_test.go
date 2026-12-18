@@ -26,19 +26,18 @@ func TestCodexExecutorPassesNativePersistentReasoningThrough(t *testing.T) {
 	const completed = `{"type":"response.completed","response":{"id":"resp_persistent","object":"response","status":"completed","model":"gpt-6.3-astra","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`
 	persistent := `{"model":"gpt-6.3-astra","instructions":"x","reasoning":{"effort":"disabled","context":"all_turns","summary":"auto"},"client_metadata":{"x-codex-window-id":"w-rc13","x-codex-turn-metadata":"` + codexNativePersistentTurnMetadata + `"},"input":[{"role":"user","content":"hi"}]}`
 	regular := strings.Replace(strings.Replace(persistent, `"effort":"disabled","context":"all_turns"`, `"effort":"xhigh"`, 1), `\"persistent\"`, `\"xhigh\"`, 1)
-	ordinaryDisabled := strings.Replace(persistent, `\"persistent\"`, `\"xhigh\"`, 1)
-
 	for _, mode := range []string{"http", "stream", "websocket", "websocket stream preparation"} {
 		for _, tc := range []struct {
 			name        string
 			body        string
+			modes       []string
 			wantEffort  string
 			wantContext string
 			wantErr     bool
 		}{
-			{name: "native persistent", body: persistent, wantEffort: "disabled", wantContext: "all_turns"},
-			{name: "regular xhigh", body: regular, wantEffort: "xhigh"},
-			{name: "disabled without persistent metadata", body: ordinaryDisabled, wantErr: true},
+			{name: "native persistent", body: persistent, modes: []string{"ultra", "persistent"}, wantEffort: "disabled", wantContext: "all_turns"},
+			{name: "regular xhigh", body: regular, modes: []string{"ultra", "persistent"}, wantEffort: "xhigh"},
+			{name: "disabled on model without persistent mode", body: persistent, modes: []string{"ultra"}, wantErr: true},
 		} {
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
 				captured := make(chan []byte, 1)
@@ -83,7 +82,7 @@ func TestCodexExecutorPassesNativePersistentReasoningThrough(t *testing.T) {
 				}
 				registry.GetGlobalRegistry().RegisterClient(auth.ID, "codex", []*registry.ModelInfo{{
 					ID: model, Object: "model", OwnedBy: "openai", Type: "openai",
-					Thinking:                   &registry.ThinkingSupport{Levels: []string{"low", "medium", "high", "xhigh", "max"}, Modes: []string{"ultra", "persistent"}},
+					Thinking:                   &registry.ThinkingSupport{Levels: []string{"low", "medium", "high", "xhigh", "max"}, Modes: tc.modes},
 					SupportConfigurationUpdate: true,
 				}})
 				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })

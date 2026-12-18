@@ -156,7 +156,7 @@ func (m *Manager) readySubscriptionRetries(ctx context.Context, model string, op
 		if cause == nil || ready[provider] != nil || !isSubscriptionTier(auth) {
 			continue
 		}
-		if !eligibility.allows(auth, model) || (pinnedAuthID != "" && auth.ID != pinnedAuthID) || round >= effectiveRequestRetryLimit(auth, defaultRetry) {
+		if !eligibility.allows(auth, model) || (pinnedAuthID != "" && auth.ID != pinnedAuthID) || round >= EffectiveRequestRetryLimit(auth, defaultRetry) {
 			continue
 		}
 		if _, ok := m.executorLocked(provider); !ok {
@@ -187,24 +187,24 @@ func (e *subscriptionRetryError) Unwrap() error { return e.cause }
 func (m *Manager) pickNextMixedWithSubscriptionRetry(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, round, defaultRetry int, attempted map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
 	retry := subscriptionRetryFromContext(ctx)
 	if retry == nil || len(retry.transportFailures) == 0 {
-		return m.pickNextMixed(ctx, providers, model, opts, tried)
+		return m.pickNextMixedWithLazyDiscovery(ctx, providers, model, opts, tried)
 	}
 
 	subscriptionCtx := context.WithValue(ctx, deferPaidKey{}, retry.transportFailures)
-	auth, executor, provider, err := m.pickNextMixed(subscriptionCtx, providers, model, opts, tried)
+	auth, executor, provider, err := m.pickNextMixedWithLazyDiscovery(subscriptionCtx, providers, model, opts, tried)
 	if !canReleasePaidFallbacks(err) {
 		return auth, executor, provider, err
 	}
 
 	ready := m.readySubscriptionRetries(ctx, model, opts, round, defaultRetry, retry.transportFailures)
 	if len(ready) == 0 {
-		return m.pickNextMixed(ctx, providers, model, opts, tried)
+		return m.pickNextMixedWithLazyDiscovery(ctx, providers, model, opts, tried)
 	}
 	if len(ready) < len(retry.transportFailures) {
 		// One provider can release its paid keys while another can still retry
 		// a subscription. Exhaust the newly eligible picks in this round.
 		subscriptionCtx = context.WithValue(ctx, deferPaidKey{}, ready)
-		auth, executor, provider, err = m.pickNextMixed(subscriptionCtx, providers, model, opts, tried)
+		auth, executor, provider, err = m.pickNextMixedWithLazyDiscovery(subscriptionCtx, providers, model, opts, tried)
 		if !canReleasePaidFallbacks(err) {
 			return auth, executor, provider, err
 		}

@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitycatalog"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
@@ -325,11 +326,8 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 		levelModel.Thinking = &levelSupport
 		modelInfo = &levelModel
 	}
-	// Native Codex persistent mode keeps its baseline effort verbatim; later
-	// configuration_update efforts are still validated.
-	codexPersistent := !isPluginApplier && isNativeCodexPersistentDoc(doc, docValid, modelInfo, baseModel, fromFormat, providerFormat, suffixResult.HasSuffix)
 	if nativeResponses {
-		normalized, errNormalize := normalizeNativeResponsesEffortDoc(doc, docValid, modelInfo, applier, fromFormat, providerFormat, HasThinkingSuffix(model) || codexPersistent)
+		normalized, errNormalize := normalizeNativeResponsesEffortDoc(doc, docValid, modelInfo, applier, fromFormat, providerFormat, HasThinkingSuffix(model))
 		modified = modified || normalized
 		if errNormalize != nil {
 			return modified, errNormalize
@@ -358,13 +356,6 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 				entry.Debug("thinking: processed config to apply |")
 			}
 		}
-		return modified, nil
-	}
-	if codexPersistent {
-		log.WithFields(log.Fields{
-			"provider": providerKey,
-			"model":    modelInfo.ID,
-		}).Debug("thinking: native codex persistent mode, passthrough |")
 		return modified, nil
 	}
 	if !isPluginApplier && fromFormat == "claude" && providerFormat == "claude" && !suffixResult.HasSuffix && (!docValid || !doc.Get("thinking").Exists() || doc.Get("thinking").Type == ojson.Null) {
@@ -1004,14 +995,13 @@ func extractGeminiConfigFromGetter(get func(string) ojson.Result, provider strin
 		}
 	}
 
-	var level, budget ojson.Result
+	var budget ojson.Result
 	for _, prefix := range prefixes {
-		if level.Type != ojson.String || strings.TrimSpace(level.String()) == "" {
-			if v := get(prefix + ".thinkingLevel"); v.Type == ojson.String && strings.TrimSpace(v.String()) != "" {
-				level = v
-			} else if v = get(prefix + ".thinking_level"); v.Type == ojson.String && strings.TrimSpace(v.String()) != "" {
-				level = v
-			}
+		if cfg := geminiThinkingLevelConfig(get(prefix + ".thinkingLevel")); hasThinkingConfig(cfg) {
+			return cfg
+		}
+		if cfg := geminiThinkingLevelConfig(get(prefix + ".thinking_level")); hasThinkingConfig(cfg) {
+			return cfg
 		}
 		if budget.Type != ojson.Number {
 			if v := get(prefix + ".thinkingBudget"); v.Type == ojson.Number {
@@ -1021,7 +1011,26 @@ func extractGeminiConfigFromGetter(get func(string) ojson.Result, provider strin
 			}
 		}
 	}
-	return geminiThinkingConfigFromValues(level, budget)
+	return geminiThinkingConfigFromValues(ojson.Result{}, budget)
+}
+
+func geminiThinkingLevelConfig(level ojson.Result) ThinkingConfig {
+	switch level.Type {
+	case ojson.String:
+		return thinkingConfigFromLevelString(level.String())
+	case ojson.Number:
+		code, ok := util.ParseExactJSONInt64(level)
+		if !ok {
+			return ThinkingConfig{}
+		}
+		mapped := antigravitycatalog.NormalizeThinkingLevelInt(code)
+		if mapped == "" {
+			return ThinkingConfig{}
+		}
+		return ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(mapped)}
+	default:
+		return ThinkingConfig{}
+	}
 }
 
 func thinkingConfigFromLevelString(raw string) ThinkingConfig {
@@ -1043,10 +1052,8 @@ func thinkingConfigFromLevelString(raw string) ThinkingConfig {
 }
 
 func geminiThinkingConfigFromValues(level, budget ojson.Result) ThinkingConfig {
-	if level.Type == ojson.String {
-		if cfg := thinkingConfigFromLevelString(level.String()); hasThinkingConfig(cfg) {
-			return cfg
-		}
+	if cfg := geminiThinkingLevelConfig(level); hasThinkingConfig(cfg) {
+		return cfg
 	}
 	if budget.Type == ojson.Number {
 		value := int(budget.Int())
@@ -1221,13 +1228,24 @@ func extractCodexConfigFromGetter(get func(string) ojson.Result) ThinkingConfig 
 }
 
 func extractCodexUsageConfig(body []byte) ThinkingConfig {
+	config, _ := codexUsageConfigWithSource(body)
+	return config
+}
+
+// ExtractCodexUsageEffort distinguishes a persistent update from the request baseline.
+func ExtractCodexUsageEffort(body []byte) (effort string, updated bool) {
+	config, updated := codexUsageConfigWithSource(body)
+	return reasoningEffortFromConfig(config), updated
+}
+
+func codexUsageConfigWithSource(body []byte) (ThinkingConfig, bool) {
 	if len(body) == 0 || !ojson.ValidBytes(body) {
-		return ThinkingConfig{}
+		return ThinkingConfig{}, false
 	}
 	if config := extractConfigurationUpdateConfig(body); hasThinkingConfig(config) {
-		return config
+		return config, true
 	}
-	return extractCodexConfig(body)
+	return extractCodexConfig(body), false
 }
 
 func extractCodexUsageConfigDoc(doc *ojson.Doc, docValid bool) ThinkingConfig {
