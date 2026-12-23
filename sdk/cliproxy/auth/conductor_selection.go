@@ -3003,6 +3003,11 @@ func (m *Manager) MaxRetryCredentials() int {
 // SelectAuthByKind selects one credential of the required kind through the
 // configured scheduling strategy. Credentials of other kinds are skipped.
 func (m *Manager) SelectAuthByKind(ctx context.Context, provider, model, requiredKind string, opts cliproxyexecutor.Options) (*Auth, error) {
+	return m.SelectAuthByKindExcept(ctx, provider, model, requiredKind, opts, nil)
+}
+
+// SelectAuthByKindExcept is SelectAuthByKind without the credentials whose IDs are in except.
+func (m *Manager) SelectAuthByKindExcept(ctx context.Context, provider, model, requiredKind string, opts cliproxyexecutor.Options, except map[string]struct{}) (*Auth, error) {
 	if m != nil && m.HomeEnabled() {
 		return nil, &Error{Code: "home_unavailable", Message: "legacy auth selection is unavailable while Home is enabled", HTTPStatus: http.StatusServiceUnavailable}
 	}
@@ -3012,7 +3017,7 @@ func (m *Manager) SelectAuthByKind(ctx context.Context, provider, model, require
 	}
 
 	selectionCtx := withRequiredAuthKind(m.withCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts), true, opts.Headers), requiredKind)
-	selected, _, errPick := m.pickNextLegacy(selectionCtx, provider, model, opts, nil)
+	selected, _, errPick := m.pickNextLegacy(selectionCtx, provider, model, opts, except)
 	if errPick != nil {
 		return nil, unwrapExecutionBoundaryError(errPick)
 	}
