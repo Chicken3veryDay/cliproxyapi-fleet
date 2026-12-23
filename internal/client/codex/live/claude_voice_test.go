@@ -25,10 +25,10 @@ func (*claudeCaptureExecutor) PrepareRequest(request *http.Request, selected *au
 
 func TestHandleClaudeVoice(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	requests := make(chan *http.Request, 4)
+	requests := make(chan *http.Request, 16)
 	upstreamServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		requests <- request
-		if request.URL.Query().Get("voice") == "refused" {
+		if refused := request.URL.Query().Get("voice"); refused == "refused" || refused == strings.TrimPrefix(request.Header.Get("Authorization"), "Bearer ") {
 			writer.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -93,6 +93,25 @@ func TestHandleClaudeVoice(t *testing.T) {
 	if !used["Bearer token-one"] || !used["Bearer token-two"] {
 		t.Errorf("both accounts should be used, got %v", used)
 	}
+
+	// One account is refused: the other one is used, also the next time, without asking again.
+	for range 3 {
+		connection, _, errDial := websocket.DefaultDialer.Dial(base+"speak?voice=token-one", nil)
+		if errDial != nil {
+			t.Fatalf("the other account was not used: %v", errDial)
+		}
+		_ = connection.Close()
+	}
+	refusals := 0
+	for len(requests) > 0 {
+		if (<-requests).Header.Get("Authorization") == "Bearer token-one" {
+			refusals++
+		}
+	}
+	if refusals != 1 {
+		t.Errorf("the refused account was asked %d times, want 1", refusals)
+	}
+	handler.claudeVoiceRests.Clear()
 
 	for target, want := range map[string]int{"other": http.StatusNotFound, "speak?voice=refused": http.StatusForbidden} {
 		connection, response, errDial := websocket.DefaultDialer.Dial(base+target, nil)

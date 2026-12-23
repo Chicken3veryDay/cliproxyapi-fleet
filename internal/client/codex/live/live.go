@@ -77,6 +77,7 @@ type Handler struct {
 	clientSecrets        *clientSecretStore
 	sidebandAPIBaseURL   string
 	claudeVoiceBaseURL   string
+	claudeVoiceRests     sync.Map // Account ID to the time until which voice leaves it alone.
 	mediaRelayMu         sync.RWMutex
 	mediaRelay           mediaRelayFactory
 	mediaRelayErr        error

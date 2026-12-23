@@ -640,8 +640,9 @@ func relayWebsockets(downstream, upstream *websocket.Conn) error {
 	firstErr := <-results
 	closeCode, closeReason := websocketCloseDetails(firstErr)
 	payload := websocket.FormatCloseMessage(closeCode, closeReason)
-	_ = downstream.WriteControl(websocket.CloseMessage, payload, time.Time{})
-	_ = upstream.WriteControl(websocket.CloseMessage, payload, time.Time{})
+	deadline := time.Now().Add(time.Second) // A stalled peer must not keep both sockets open.
+	_ = downstream.WriteControl(websocket.CloseMessage, payload, deadline)
+	_ = upstream.WriteControl(websocket.CloseMessage, payload, deadline)
 	_ = downstream.Close()
 	_ = upstream.Close()
 	<-results

@@ -3,18 +3,25 @@ package live
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
 )
 
-const claudeVoiceBaseURL = "wss://api.anthropic.com"
+const (
+	claudeVoiceBaseURL          = "wss://api.anthropic.com"
+	claudeVoiceAttempts         = 6
+	claudeVoiceHandshakeTimeout = 10 * time.Second
+	claudeVoiceRest             = time.Minute
+	claudeVoiceLongestRest      = time.Hour
+)
 
 // The only Claude services that can be reached this way, by the name they have here.
 var claudeVoicePaths = map[string]string{
@@ -40,48 +47,13 @@ func (h *Handler) HandleClaudeVoice(c *gin.Context) {
 		return
 	}
 	ctx := coreexecutor.WithDownstreamWebsocket(context.WithValue(c.Request.Context(), "gin", c))
-	selected, errSelect := h.authManager.SelectAuthByKind(ctx, "claude", "", auth.AuthKindOAuth, coreexecutor.Options{Headers: liveSelectionHeaders(c)})
-	if errSelect != nil {
-		writeSelectionError(c, errSelect)
-		return
-	}
-	if selected == nil {
-		writeRealtimeError(c, http.StatusServiceUnavailable, "Claude auth unavailable", "server_error", "claude_auth_unavailable")
-		return
-	}
-	logging.SetGinCPATraceID(c, selected.EnsureIndex())
-
-	query := c.Request.URL.Query()
-	query.Del("key")
-	query.Del("auth_token")
-	upstreamURL := h.claudeVoiceBaseURL + path + "?" + query.Encode()
-	request, errRequest := http.NewRequestWithContext(ctx, http.MethodGet, websocketHTTPURL(upstreamURL), nil)
-	if errRequest != nil {
-		writeRealtimeError(c, http.StatusBadRequest, "Invalid Claude voice request", "invalid_request_error", "invalid_request")
-		return
-	}
-	if errPrepare := h.authManager.PrepareHttpRequest(ctx, selected, request); errPrepare != nil {
-		writeRealtimeError(c, http.StatusServiceUnavailable, "Claude auth unavailable", "server_error", "claude_auth_unavailable")
-		return
-	}
-	request.Header.Set("anthropic-beta", "oauth-2025-04-20")
-	request.Header.Set("x-app", "cli")
-	if words := strings.TrimSpace(c.GetHeader("x-config-keyterms")); words != "" {
-		request.Header.Set("x-config-keyterms", words)
-	}
-
-	upstream, response, errDial := newProxyAwareSidebandDialer(h.currentConfig(), selected).DialContext(ctx, upstreamURL, request.Header)
-	if errDial != nil {
-		status := clienterror.HTTPStatusFromErrorOr(errDial, http.StatusBadGateway)
-		if response != nil && response.StatusCode > 0 {
-			status = response.StatusCode
+	upstream, status := h.dialClaudeVoice(ctx, c, path)
+	if upstream == nil {
+		if status > 0 {
+			writeRealtimeError(c, status, "Claude voice upstream unavailable", "api_error", "claude_voice_upstream_unavailable")
 		}
-		closeHandshakeBody(response, "claude voice rejected")
-		log.WithField("status", status).Warnf("claude voice %s: upstream handshake failed", c.Param("service"))
-		writeRealtimeError(c, status, "Claude voice upstream unavailable", "api_error", "claude_voice_upstream_unavailable")
 		return
 	}
-	closeHandshakeBody(response, "claude voice handshake")
 	closeUpstream := websocketCloseFunc("upstream", upstream)
 	defer func() { _ = closeUpstream() }()
 	downstream, errUpgrade := sidebandUpgrader.Upgrade(c.Writer, c.Request, nil)
@@ -93,4 +65,68 @@ func (h *Handler) HandleClaudeVoice(c *gin.Context) {
 	if errRelay := relayWebsockets(downstream, upstream); errRelay != nil && !isNormalWebsocketClose(errRelay) {
 		log.WithError(errRelay).Debug("claude voice relay closed")
 	}
+}
+
+// dialClaudeVoice goes on to the next account when one is refused. That says nothing about whether
+// the account can still serve models, so the shared scheduler is not told, and only voice leaves the
+// account alone for a while. Without a connection it returns the status to answer with, or 0 when the
+// client has been answered already.
+func (h *Handler) dialClaudeVoice(ctx context.Context, c *gin.Context, path string) (*websocket.Conn, int) {
+	query := c.Request.URL.Query()
+	query.Del("key")
+	query.Del("auth_token")
+	upstreamURL := h.claudeVoiceBaseURL + path + "?" + query.Encode()
+	status := http.StatusServiceUnavailable
+	for range claudeVoiceAttempts {
+		selected, errSelect := h.authManager.SelectAuthByKind(ctx, "claude", "", auth.AuthKindOAuth, coreexecutor.Options{Headers: liveSelectionHeaders(c)})
+		if errSelect != nil {
+			writeSelectionError(c, errSelect)
+			return nil, 0
+		}
+		if selected == nil {
+			return nil, http.StatusServiceUnavailable
+		}
+		if until, resting := h.claudeVoiceRests.Load(selected.ID); resting && time.Now().Before(until.(time.Time)) {
+			continue
+		}
+		request, errRequest := http.NewRequestWithContext(ctx, http.MethodGet, websocketHTTPURL(upstreamURL), nil)
+		if errRequest != nil {
+			return nil, http.StatusBadRequest
+		}
+		if errPrepare := h.authManager.PrepareHttpRequest(ctx, selected, request); errPrepare != nil {
+			return nil, http.StatusServiceUnavailable
+		}
+		request.Header.Set("anthropic-beta", "oauth-2025-04-20")
+		request.Header.Set("x-app", "cli")
+		if words := strings.TrimSpace(c.GetHeader("x-config-keyterms")); words != "" {
+			request.Header.Set("x-config-keyterms", words)
+		}
+		dialer := newProxyAwareSidebandDialer(h.currentConfig(), selected)
+		dialer.HandshakeTimeout = claudeVoiceHandshakeTimeout
+		upstream, response, errDial := dialer.DialContext(ctx, upstreamURL, request.Header)
+		if errDial == nil {
+			closeHandshakeBody(response, "claude voice handshake")
+			h.claudeVoiceRests.Delete(selected.ID)
+			logging.SetGinCPATraceID(c, selected.EnsureIndex())
+			return upstream, 0
+		}
+		if ctx.Err() != nil {
+			closeHandshakeBody(response, "claude voice cancelled")
+			return nil, 0
+		}
+		status = http.StatusBadGateway
+		rest := claudeVoiceRest
+		if response != nil {
+			if response.StatusCode >= http.StatusBadRequest {
+				status = response.StatusCode
+			}
+			if seconds, errSeconds := strconv.Atoi(response.Header.Get("Retry-After")); errSeconds == nil && seconds > 0 {
+				rest = min(time.Duration(seconds)*time.Second, claudeVoiceLongestRest)
+			}
+		}
+		closeHandshakeBody(response, "claude voice rejected")
+		h.claudeVoiceRests.Store(selected.ID, time.Now().Add(rest))
+		log.WithField("status", status).Warn("claude voice: an account was refused, trying the next one")
+	}
+	return nil, status
 }
