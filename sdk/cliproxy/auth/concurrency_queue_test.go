@@ -357,6 +357,69 @@ func TestManagerRequeuesUpstreamConcurrencyRefusal(t *testing.T) {
 	}
 }
 
+// A quota reset while a request waits for its next try must not make the answer
+// to that try look older than the reset.
+func TestManagerCountsQuotaFailureOfRequestThatWaitedThroughReset(t *testing.T) {
+	quotaError := func() error {
+		retry := time.Hour
+		return &concurrencyTestError{status: 429, message: `{"error":{"type":"rate_limit_error","message":"usage limit reached"}}`, retryAfter: &retry}
+	}
+	firstChunk := func(err error) (*cliproxyexecutor.StreamResult, error) {
+		chunks := make(chan cliproxyexecutor.StreamChunk, 1)
+		chunks <- cliproxyexecutor.StreamChunk{Err: err}
+		close(chunks)
+		return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
+	}
+	for name, stream := range map[string]bool{"whole": false, "stream": true} {
+		t.Run(name, func(t *testing.T) {
+			withQuotaCooldownEnabled(t)
+			var calls atomic.Int32
+			answer := func() error {
+				if calls.Add(1) == 1 {
+					return slotFullError()
+				}
+				return quotaError()
+			}
+			executor := &claudeCancellationTestExecutor{}
+			executor.executeFn = func(context.Context, *Auth) (cliproxyexecutor.Response, error) {
+				return cliproxyexecutor.Response{}, answer()
+			}
+			executor.streamFn = func(context.Context, *Auth) (*cliproxyexecutor.StreamResult, error) {
+				return firstChunk(answer())
+			}
+			manager, auth, model, clock := newConcurrencyTestManager(t, executor, 1)
+			done := make(chan error, 1)
+			go func() {
+				var err error
+				if stream {
+					var result *cliproxyexecutor.StreamResult
+					result, err = manager.ExecuteStream(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true})
+					if err == nil {
+						for chunk := range result.Chunks {
+							err = chunk.Err
+						}
+					}
+				} else {
+					_, err = manager.Execute(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+				}
+				done <- err
+			}()
+			waitQueueUntil(t, "re-queue back-off timer", func() bool { return clock.pendingTimers() == 1 })
+			if _, _, errReset := manager.ResetQuota(WithSkipPersist(context.Background()), auth.ID); errReset != nil {
+				t.Fatalf("ResetQuota returned error: %v", errReset)
+			}
+			clock.Advance(time.Second)
+			if err := <-done; err == nil {
+				t.Fatal("the quota failure did not reach the client")
+			}
+			got, _ := manager.GetByID(auth.ID)
+			if state := existingModelState(got, model); state == nil || !state.Unavailable {
+				t.Fatalf("the quota failure after the reset was dropped as old: %+v", state)
+			}
+		})
+	}
+}
+
 func TestManagerConcurrencyLongRateLimitStillFailsFast(t *testing.T) {
 	wait := 7 * time.Minute
 	cases := map[string]error{

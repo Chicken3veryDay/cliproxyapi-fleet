@@ -53,8 +53,8 @@ func (p CredentialResultPolicy) FeedbackStale(a *Auth, r Result, records []Coold
 	if !at.After(a.Quota.ObservedAt) && p.IsDevinQuotaFailure(r) {
 		return true
 	}
-	quotaOrSuccess := r.Success || p.QuotaFailure(r)
-	if quotaOrSuccess && !at.After(a.QuotaResetAt) {
+	quotaOrSuccess := r.Success || p.QuotaFailure(r) || isCreditBalanceTooLowResultError(r.Error)
+	if quotaOrSuccess && (!at.After(a.QuotaResetAt) || (!r.StartedAt.IsZero() && !r.StartedAt.After(a.QuotaResetAt))) {
 		return true
 	}
 	if r.CredentialScope {
@@ -64,8 +64,11 @@ func (p CredentialResultPolicy) FeedbackStale(a *Auth, r Result, records []Coold
 		return true
 	}
 	state := existingModelState(a, r.Model)
-	if state != nil && (!at.After(state.LastObservedAt) || (quotaOrSuccess && !at.After(state.QuotaResetAt))) {
-		return true
+	if state != nil {
+		modelResetAt := laterTime(state.QuotaResetAt, state.QuotaResetFenceAt)
+		if !at.After(state.LastObservedAt) || (quotaOrSuccess && (!at.After(modelResetAt) || (!r.StartedAt.IsZero() && !r.StartedAt.After(modelResetAt)))) {
+			return true
+		}
 	}
 	if !r.Success || r.StartedAt.IsZero() {
 		return false

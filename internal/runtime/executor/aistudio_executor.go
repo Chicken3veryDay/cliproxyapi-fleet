@@ -127,6 +127,9 @@ func (e *AIStudioExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth,
 	if opts.Alt == "responses/compact" {
 		return resp, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
 	}
+	if helps.IsOpenAIImageRequest(opts) {
+		return helps.ExecuteGeminiOpenAIImage(ctx, e.Identifier(), auth, req, opts, e.Execute)
+	}
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
@@ -202,7 +205,7 @@ func (e *AIStudioExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth,
 	}
 	if wsResp.Status < 200 || wsResp.Status >= 300 {
 		if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, body.replayScope, wsResp.Status, wsResp.Body); errClear != nil {
-			logAntigravityReasoningReplayDegraded(body.replayScope, "invalidate", errClear)
+			logAntigravityReasoningReplayDegraded(ctx, body.replayScope, "invalidate", errClear)
 		}
 		err = statusErr{code: wsResp.Status, msg: string(wsResp.Body)}
 		if len(wsResp.StreamBody) > 0 || len(wsResp.Body) > 0 {
@@ -256,6 +259,9 @@ func (e *AIStudioExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth,
 func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
 	if opts.Alt == "responses/compact" {
 		return nil, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
+	}
+	if helps.IsOpenAIImageRequest(opts) {
+		return helps.ExecuteGeminiOpenAIImageStream(ctx, e.Identifier(), auth, req, opts, e.ExecuteStream)
 	}
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
@@ -335,7 +341,7 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 		publishNon2xxStreamFailure := func() error {
 			errBytes := errBody.Bytes()
 			if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, body.replayScope, firstEvent.Status, errBytes); errClear != nil {
-				logAntigravityReasoningReplayDegraded(body.replayScope, "invalidate", errClear)
+				logAntigravityReasoningReplayDegraded(ctx, body.replayScope, "invalidate", errClear)
 			}
 			statusError := statusErr{code: firstEvent.Status, msg: errBody.String()}
 			streamUsage := observeAIStudioRelayUsageBody(errBytes, body.payload, reporter)
@@ -616,7 +622,7 @@ func (e *AIStudioExecutor) consumeStream(
 				}
 				if event.Status < http.StatusOK || event.Status >= http.StatusMultipleChoices {
 					if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, body.replayScope, event.Status, event.Payload); errClear != nil {
-						logAntigravityReasoningReplayDegraded(body.replayScope, "invalidate", errClear)
+						logAntigravityReasoningReplayDegraded(ctx, body.replayScope, "invalidate", errClear)
 					}
 					errResponse := statusErr{code: event.Status, msg: string(event.Payload)}
 					helps.RecordAPIResponseError(ctx, e.cfg, errResponse)
@@ -845,7 +851,7 @@ func (e *AIStudioExecutor) translateRequestForAuth(ctx context.Context, auth *cl
 		return nil, translatedPayload{}, err
 	}
 	doc := ojson.NewDoc(payload)
-	if err = helps.ApplyThinkingWithSourcePayloadDoc(doc, req.Payload, originalPayloadSource, req.Model, from.String(), to.String(), e.Identifier()); err != nil {
+	if err = helps.ApplyThinkingWithSourcePayloadDocContext(ctx, doc, req.Payload, originalPayloadSource, req.Model, from.String(), to.String(), e.Identifier()); err != nil {
 		return nil, translatedPayload{}, err
 	}
 	fixGeminiImageAspectRatioDoc(baseModel, doc)
@@ -870,7 +876,7 @@ func (e *AIStudioExecutor) translateRequestForAuth(ctx context.Context, auth *cl
 		helps.EnsureGeminiTrailingUserContentDoc(doc, "contents")
 	}
 	normalizeAIStudioThinkingLevelDoc(doc)
-	internalsignature.SanitizeNonVertexGeminiRequestThoughtSignaturesDoc(doc, "contents")
+	internalsignature.SanitizeNonVertexGeminiRequestThoughtSignaturesDocContext(ctx, doc, "contents")
 	replayScope := antigravityReasoningReplayScope{}
 	var replayRequestPayload []byte
 	if antigravityUsesReasoningReplayCache(baseModel) {
@@ -881,7 +887,7 @@ func (e *AIStudioExecutor) translateRequestForAuth(ctx context.Context, auth *cl
 			return nil, translatedPayload{}, errReplay
 		}
 		if changedReplay {
-			internalsignature.SanitizeNonVertexGeminiRequestThoughtSignaturesDoc(doc, "contents")
+			internalsignature.SanitizeNonVertexGeminiRequestThoughtSignaturesDocContext(ctx, doc, "contents")
 		}
 	}
 	if action == "countTokens" {

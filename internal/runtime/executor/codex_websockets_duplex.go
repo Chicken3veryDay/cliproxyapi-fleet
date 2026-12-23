@@ -1085,10 +1085,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					// The conductor records the original classification without replaying
 					// this already-started stream on another credential.
 					reporter.PublishFailure(ctx, credentialErr)
-					if !billing && !send(cliproxyexecutor.StreamChunk{Payload: payload}) {
-						return
+					if billing || send(cliproxyexecutor.StreamChunk{Payload: payload, PairedTerminalError: true}) {
+						send(cliproxyexecutor.StreamChunk{Err: credentialErr})
 					}
-					send(cliproxyexecutor.StreamChunk{Err: credentialErr})
 					return
 				}
 			}

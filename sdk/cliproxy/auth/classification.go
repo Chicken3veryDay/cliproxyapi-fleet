@@ -1,6 +1,10 @@
 package auth
 
-import "strings"
+import (
+	"strings"
+
+	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
+)
 
 const (
 	AuthKindAPIKey = "apikey"
@@ -20,6 +24,7 @@ const (
 	AttributeCodexDisableCloaking        = "codex_disable_cloaking"
 	AttributeCodexDisableImageGeneration = "codex_disable_image_generation"
 	AttributeConfigIndex                 = "config_index"
+	AttributeConfiguredAccountID         = "configured_account_id"
 	AttributeHTTPToWebsockets            = "http_to_websockets"
 	AttributePath                        = "path"
 	AttributeRuntimeOnly                 = "runtime_only"
@@ -28,22 +33,34 @@ const (
 	AttributeWeight                      = "weight"
 )
 
+// ConfiguredAccountID returns the optional operator-configured logical account
+// identifier for configured API keys.
+func (a *Auth) ConfiguredAccountID() string {
+	return authAttribute(a, AttributeConfiguredAccountID)
+}
+
 // AuthKind returns the credential kind using explicit metadata first and legacy
 // field-shape fallbacks second.
 func (a *Auth) AuthKind() string {
+	baseauth.MetadataMu.RLock()
+	defer baseauth.MetadataMu.RUnlock()
+	return a.authKindLocked()
+}
+
+func (a *Auth) authKindLocked() string {
 	if a == nil {
 		return ""
 	}
-	if IsCodexUseSIWC(a) {
+	if isCodexUseSIWCLocked(a) {
 		return AuthKindOAuth
 	}
-	if kind := explicitAuthKind(a); kind != "" {
+	if kind := explicitAuthKindLocked(a); kind != "" {
 		return kind
 	}
-	if authAttribute(a, AttributeAPIKey) != "" {
+	if authAttributeLocked(a, AttributeAPIKey) != "" {
 		return AuthKindAPIKey
 	}
-	if authHasOAuthMetadata(a) {
+	if authHasOAuthMetadataLocked(a) {
 		return AuthKindOAuth
 	}
 	return ""
@@ -63,16 +80,19 @@ func (a *Auth) APIKeyGroup() string {
 
 // AuthSourceKind returns where the Auth entry came from at runtime.
 func (a *Auth) AuthSourceKind() string {
+	baseauth.MetadataMu.RLock()
+	defer baseauth.MetadataMu.RUnlock()
+
 	if a == nil {
 		return ""
 	}
-	if strings.EqualFold(authAttribute(a, AttributeRuntimeOnly), "true") {
+	if strings.EqualFold(authAttributeLocked(a, AttributeRuntimeOnly), "true") {
 		return AuthSourceMemory
 	}
-	if source := normalizeAuthSourceKind(authAttribute(a, AttributeSourceBackend)); source != "" {
+	if source := normalizeAuthSourceKind(authAttributeLocked(a, AttributeSourceBackend)); source != "" {
 		return source
 	}
-	source := authAttribute(a, AttributeSource)
+	source := authAttributeLocked(a, AttributeSource)
 	if source != "" {
 		sourceLower := strings.ToLower(source)
 		if strings.HasPrefix(sourceLower, AuthSourceConfig+":") {
@@ -83,7 +103,7 @@ func (a *Auth) AuthSourceKind() string {
 		}
 		return AuthSourceFile
 	}
-	if authAttribute(a, AttributePath) != "" {
+	if authAttributeLocked(a, AttributePath) != "" {
 		return AuthSourceFile
 	}
 	if strings.TrimSpace(a.FileName) != "" {
@@ -97,10 +117,13 @@ func (a *Auth) AuthSourceKind() string {
 // none is detected. Unrecognized non-empty Attributes["auth_kind"] values
 // (such as "setup_token") return "" so callers leave them intact.
 func ResolveFileAuthKind(a *Auth) string {
+	baseauth.MetadataMu.RLock()
+	defer baseauth.MetadataMu.RUnlock()
+
 	if a == nil {
 		return AuthKindOAuth
 	}
-	if IsCodexUseSIWC(a) {
+	if isCodexUseSIWCLocked(a) {
 		return AuthKindOAuth
 	}
 	if a.Attributes != nil {
@@ -115,7 +138,7 @@ func ResolveFileAuthKind(a *Auth) string {
 			}
 		}
 	}
-	if kind := a.AuthKind(); kind != "" {
+	if kind := a.authKindLocked(); kind != "" {
 		return kind
 	}
 	return AuthKindOAuth
@@ -125,6 +148,9 @@ func ResolveFileAuthKind(a *Auth) string {
 // onto a plugin-parsed credential when the plugin did not specify an auth_kind
 // or static api_key itself (and Codex SIWC is not active).
 func InheritFileAuthKind(a *Auth, fileMeta map[string]any) {
+	baseauth.MetadataMu.Lock()
+	defer baseauth.MetadataMu.Unlock()
+
 	if a == nil || len(fileMeta) == 0 {
 		return
 	}
@@ -147,7 +173,7 @@ func InheritFileAuthKind(a *Auth, fileMeta map[string]any) {
 	}
 	rawFileKind, _ := fileMeta[AttributeAuthKind].(string)
 	rawFileKind = strings.TrimSpace(rawFileKind)
-	if rawFileKind != "" && authMetadataString(a, AttributeAuthKind) == "" {
+	if rawFileKind != "" && authMetadataStringLocked(a, AttributeAuthKind) == "" {
 		if a.Metadata == nil {
 			a.Metadata = make(map[string]any, 1)
 		}
@@ -155,11 +181,11 @@ func InheritFileAuthKind(a *Auth, fileMeta map[string]any) {
 	}
 	if a.Attributes != nil {
 		attrKind := strings.TrimSpace(a.Attributes[AttributeAuthKind])
-		if attrKind != "" && IsCodexUseSIWC(a) {
+		if attrKind != "" && isCodexUseSIWCLocked(a) {
 			if strings.TrimSpace(a.Attributes["siwc_prev_auth_kind"]) == "" {
 				a.Attributes["siwc_prev_auth_kind"] = attrKind
 			}
-			if !strings.EqualFold(attrKind, AuthKindOAuth) && authMetadataString(a, AttributeAuthKind) == "" {
+			if !strings.EqualFold(attrKind, AuthKindOAuth) && authMetadataStringLocked(a, AttributeAuthKind) == "" {
 				if a.Metadata == nil {
 					a.Metadata = make(map[string]any, 1)
 				}
@@ -167,7 +193,7 @@ func InheritFileAuthKind(a *Auth, fileMeta map[string]any) {
 			}
 		}
 	}
-	if normalizeAuthKind(rawFileKind) == AuthKindAPIKey && !IsCodexUseSIWC(a) && explicitAuthKind(a) == AuthKindOAuth {
+	if normalizeAuthKind(rawFileKind) == AuthKindAPIKey && !isCodexUseSIWCLocked(a) && explicitAuthKindLocked(a) == AuthKindOAuth {
 		if a.Attributes == nil {
 			a.Attributes = make(map[string]string, 1)
 		}
@@ -178,17 +204,25 @@ func InheritFileAuthKind(a *Auth, fileMeta map[string]any) {
 // IsExplicitAPIKeyAuth reports whether auth explicitly declares an API-key auth_kind
 // (excluding Codex SIWC credentials, which always classify as OAuth).
 func IsExplicitAPIKeyAuth(a *Auth) bool {
-	return a != nil && !IsCodexUseSIWC(a) && explicitAuthKind(a) == AuthKindAPIKey
+	baseauth.MetadataMu.RLock()
+	defer baseauth.MetadataMu.RUnlock()
+	return a != nil && !isCodexUseSIWCLocked(a) && explicitAuthKindLocked(a) == AuthKindAPIKey
 }
 
 func explicitAuthKind(a *Auth) string {
+	baseauth.MetadataMu.RLock()
+	defer baseauth.MetadataMu.RUnlock()
+	return explicitAuthKindLocked(a)
+}
+
+func explicitAuthKindLocked(a *Auth) string {
 	if a == nil {
 		return ""
 	}
-	if kind := normalizeAuthKind(authAttribute(a, AttributeAuthKind)); kind != "" {
+	if kind := normalizeAuthKind(authAttributeLocked(a, AttributeAuthKind)); kind != "" {
 		return kind
 	}
-	if kind := normalizeAuthKind(authMetadataString(a, AttributeAuthKind)); kind != "" {
+	if kind := normalizeAuthKind(authMetadataStringLocked(a, AttributeAuthKind)); kind != "" {
 		return kind
 	}
 	return ""
@@ -224,15 +258,12 @@ func normalizeAuthSourceKind(source string) string {
 	}
 }
 
-func authHasOAuthMetadata(auth *Auth) bool {
+func authHasOAuthMetadataLocked(auth *Auth) bool {
 	if auth == nil || len(auth.Metadata) == 0 {
 		return false
 	}
-	if authOuterAccessToken(auth) != "" || authRefreshToken(auth) != "" {
-		return true
-	}
-	for _, key := range []string{"id_token", "email", "token_type", "expires_at", "expired"} {
-		if authMetadataString(auth, key) != "" {
+	for _, key := range []string{"access_token", "accessToken", "refresh_token", "refreshToken", "id_token", "email", "token_type", "expires_at", "expired"} {
+		if authMetadataStringLocked(auth, key) != "" {
 			return true
 		}
 	}
@@ -249,6 +280,12 @@ func authHasOAuthMetadata(auth *Auth) bool {
 }
 
 func authAttribute(auth *Auth, key string) string {
+	baseauth.MetadataMu.RLock()
+	defer baseauth.MetadataMu.RUnlock()
+	return authAttributeLocked(auth, key)
+}
+
+func authAttributeLocked(auth *Auth, key string) string {
 	if auth == nil || auth.Attributes == nil {
 		return ""
 	}
@@ -256,6 +293,12 @@ func authAttribute(auth *Auth, key string) string {
 }
 
 func authMetadataString(auth *Auth, key string) string {
+	baseauth.MetadataMu.RLock()
+	defer baseauth.MetadataMu.RUnlock()
+	return authMetadataStringLocked(auth, key)
+}
+
+func authMetadataStringLocked(auth *Auth, key string) string {
 	if auth == nil || auth.Metadata == nil {
 		return ""
 	}

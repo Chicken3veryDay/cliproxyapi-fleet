@@ -371,9 +371,13 @@ func (cfg *Config) SanitizeOpenAICompatibility() {
 	for i := range cfg.OpenAICompatibility {
 		e := cfg.OpenAICompatibility[i]
 		e.Name = strings.TrimSpace(e.Name)
+		e.AccountID = strings.TrimSpace(e.AccountID)
 		e.Prefix = normalizeModelPrefix(e.Prefix)
 		e.BaseURL = strings.TrimSpace(e.BaseURL)
 		e.Headers = NormalizeHeaders(e.Headers)
+		for j := range e.APIKeyEntries {
+			e.APIKeyEntries[j].AccountID = strings.TrimSpace(e.APIKeyEntries[j].AccountID)
+		}
 		if e.BaseURL == "" {
 			// Skip providers with no base-url; treated as removed
 			continue
@@ -422,6 +426,7 @@ func DefaultCredentialBaseURL(provider string) string {
 // filtering. Stored option trees may omit their credential and endpoint fields.
 func (e *CodexKey) NormalizeProviderFields(provider string) {
 	e.Name = strings.TrimSpace(e.Name)
+	e.AccountID = strings.TrimSpace(e.AccountID)
 	e.Prefix = normalizeModelPrefix(e.Prefix)
 	e.BaseURL = strings.TrimSpace(e.BaseURL)
 	e.Headers = NormalizeHeaders(e.Headers)
@@ -669,6 +674,7 @@ func (cfg *Config) SanitizeClaudeKeys() {
 // NormalizeProviderFields also applies to persisted Claude execution options.
 func (entry *ClaudeKey) NormalizeProviderFields() {
 	entry.Name = strings.TrimSpace(entry.Name)
+	entry.AccountID = strings.TrimSpace(entry.AccountID)
 	entry.Prefix = normalizeModelPrefix(entry.Prefix)
 	entry.Headers = NormalizeHeaders(entry.Headers)
 	entry.ExcludedModels = NormalizeExcludedModels(entry.ExcludedModels)
@@ -694,6 +700,7 @@ func sanitizeGeminiKeyEntries(entries []GeminiKey) []GeminiKey {
 		if entry.APIKey == "" && entry.BaseURL == "" {
 			continue
 		}
+		entry.AccountID = strings.TrimSpace(entry.AccountID)
 		entry.Prefix = normalizeModelPrefix(entry.Prefix)
 		entry.ProxyURL = strings.TrimSpace(entry.ProxyURL)
 		entry.Headers = NormalizeHeaders(entry.Headers)
