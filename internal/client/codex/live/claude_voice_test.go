@@ -124,3 +124,80 @@ func TestHandleClaudeVoice(t *testing.T) {
 		}
 	}
 }
+
+func TestHandleClaudeVoicePrefersAnAccountWithoutAConnection(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	accounts := make(chan string, 16)
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		upgrader := websocket.Upgrader{}
+		connection, errUpgrade := upgrader.Upgrade(writer, request, nil)
+		if errUpgrade != nil {
+			return
+		}
+		defer func() { _ = connection.Close() }()
+		accounts <- request.URL.Path + strings.TrimPrefix(request.Header.Get("Authorization"), "Bearer token-")
+		_, _, _ = connection.ReadMessage()
+	}))
+	defer upstreamServer.Close()
+
+	manager := auth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(&claudeCaptureExecutor{})
+	for _, name := range []string{"one", "two"} {
+		if _, errRegister := manager.Register(context.Background(), &auth.Auth{
+			ID: name, Provider: "claude", Status: auth.StatusActive,
+			Metadata: map[string]any{"access_token": "token-" + name},
+		}); errRegister != nil {
+			t.Fatal(errRegister)
+		}
+	}
+	handler := NewHandler(manager, nil)
+	handler.claudeVoiceBaseURL = "ws" + strings.TrimPrefix(upstreamServer.URL, "http")
+	router := gin.New()
+	router.GET("/v1/claude/voice/:service", handler.HandleClaudeVoice)
+	server := httptest.NewServer(router)
+	defer server.Close()
+	open := func(service string) (*websocket.Conn, string) {
+		t.Helper()
+		connection, _, errDial := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/claude/voice/"+service, nil)
+		if errDial != nil {
+			t.Fatal(errDial)
+		}
+		return connection, <-accounts
+	}
+	openConnections := func() int {
+		handler.claudeVoiceOpen.mu.Lock()
+		defer handler.claudeVoiceOpen.mu.Unlock()
+		return len(handler.claudeVoiceOpen.open)
+	}
+
+	held, busy := open("speak")
+	// The selector takes turns, so without the count every second one would go to the busy account.
+	for range 4 {
+		connection, used := open("speak")
+		if used == busy {
+			t.Fatalf("a second connection went to %s, which has one already", used)
+		}
+		_ = connection.Close()
+		deadline := time.Now().Add(5 * time.Second)
+		for openConnections() > 1 {
+			if time.Now().After(deadline) {
+				t.Fatal("a closed connection is still counted")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	// With all of them busy it is tried all the same, and another service does not count.
+	second, _ := open("speak")
+	third, _ := open("speak")
+	other, _ := open("listen")
+	for _, connection := range []*websocket.Conn{held, second, third, other} {
+		_ = connection.Close()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for openConnections() > 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("closed connections are still counted")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}

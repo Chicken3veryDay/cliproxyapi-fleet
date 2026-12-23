@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -17,7 +18,7 @@ import (
 
 const (
 	claudeVoiceBaseURL          = "wss://api.anthropic.com"
-	claudeVoiceAttempts         = 6
+	claudeVoiceAttempts         = 8
 	claudeVoiceHandshakeTimeout = 10 * time.Second
 	claudeVoiceRest             = time.Minute
 	claudeVoiceLongestRest      = time.Hour
@@ -27,6 +28,35 @@ const (
 var claudeVoicePaths = map[string]string{
 	"listen": "/api/ws/speech_to_text/voice_stream",
 	"speak":  "/api/ws/text_to_speech/text_stream",
+}
+
+// claudeVoiceConnections counts the open connections of each account to each service. Anthropic
+// refuses or drops a second one, so they are spread over the accounts.
+type claudeVoiceConnections struct {
+	mu   sync.Mutex
+	open map[string]int
+}
+
+// take counts one more connection. Unless evenIfBusy is set, it does not when there is one already.
+// The returned function has to be called once the connection is over.
+func (o *claudeVoiceConnections) take(path, authID string, evenIfBusy bool) (func(), bool) {
+	key := path + "|" + authID
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.open[key] > 0 && !evenIfBusy {
+		return nil, false
+	}
+	if o.open == nil {
+		o.open = make(map[string]int)
+	}
+	o.open[key]++
+	return sync.OnceFunc(func() {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		if o.open[key]--; o.open[key] <= 0 {
+			delete(o.open, key)
+		}
+	}), true
 }
 
 // HandleClaudeVoice relays Claude's own speech recognition ("listen") or voice ("speak") through one
@@ -47,13 +77,14 @@ func (h *Handler) HandleClaudeVoice(c *gin.Context) {
 		return
 	}
 	ctx := coreexecutor.WithDownstreamWebsocket(context.WithValue(c.Request.Context(), "gin", c))
-	upstream, status := h.dialClaudeVoice(ctx, c, path)
+	upstream, release, status := h.dialClaudeVoice(ctx, c, path)
 	if upstream == nil {
 		if status > 0 {
 			writeRealtimeError(c, status, "Claude voice upstream unavailable", "api_error", "claude_voice_upstream_unavailable")
 		}
 		return
 	}
+	defer release()
 	closeUpstream := websocketCloseFunc("upstream", upstream)
 	defer func() { _ = closeUpstream() }()
 	downstream, errUpgrade := sidebandUpgrader.Upgrade(c.Writer, c.Request, nil)
@@ -69,37 +100,42 @@ func (h *Handler) HandleClaudeVoice(c *gin.Context) {
 
 // dialClaudeVoice goes on to the next account when one is refused. That says nothing about whether
 // the account can still serve models, so the shared scheduler is not told, and only voice leaves the
-// account alone for a while. Without a connection it returns the status to answer with, or 0 when the
+// account alone for a while. An account without an open connection to the service goes first. The
+// returned function has to be called once the connection is over. Without a connection it returns the status to answer with, or 0 when the
 // client has been answered already.
-func (h *Handler) dialClaudeVoice(ctx context.Context, c *gin.Context, path string) (*websocket.Conn, int) {
+func (h *Handler) dialClaudeVoice(ctx context.Context, c *gin.Context, path string) (*websocket.Conn, func(), int) {
 	query := c.Request.URL.Query()
 	query.Del("key")
 	query.Del("auth_token")
 	upstreamURL := h.claudeVoiceBaseURL + path + "?" + query.Encode()
 	status := http.StatusServiceUnavailable
-	for range claudeVoiceAttempts {
+	for attempt := range claudeVoiceAttempts {
 		selected, errSelect := h.authManager.SelectAuthByKind(ctx, "claude", "", auth.AuthKindOAuth, coreexecutor.Options{Headers: liveSelectionHeaders(c)})
 		if errSelect != nil {
 			writeSelectionError(c, errSelect)
-			return nil, 0
+			return nil, nil, 0
 		}
 		if selected == nil {
-			return nil, http.StatusServiceUnavailable
+			return nil, nil, http.StatusServiceUnavailable
 		}
 		if until, resting := h.claudeVoiceRests.Load(selected.ID); resting && time.Now().Before(until.(time.Time)) {
 			continue
 		}
 		request, errRequest := http.NewRequestWithContext(ctx, http.MethodGet, websocketHTTPURL(upstreamURL), nil)
 		if errRequest != nil {
-			return nil, http.StatusBadRequest
+			return nil, nil, http.StatusBadRequest
 		}
 		if errPrepare := h.authManager.PrepareHttpRequest(ctx, selected, request); errPrepare != nil {
-			return nil, http.StatusServiceUnavailable
+			return nil, nil, http.StatusServiceUnavailable
 		}
 		request.Header.Set("anthropic-beta", "oauth-2025-04-20")
 		request.Header.Set("x-app", "cli")
 		if words := strings.TrimSpace(c.GetHeader("x-config-keyterms")); words != "" {
 			request.Header.Set("x-config-keyterms", words)
+		}
+		release, free := h.claudeVoiceOpen.take(path, selected.ID, attempt >= claudeVoiceAttempts/2)
+		if !free {
+			continue
 		}
 		dialer := newProxyAwareSidebandDialer(h.currentConfig(), selected)
 		dialer.HandshakeTimeout = claudeVoiceHandshakeTimeout
@@ -108,11 +144,12 @@ func (h *Handler) dialClaudeVoice(ctx context.Context, c *gin.Context, path stri
 			closeHandshakeBody(response, "claude voice handshake")
 			h.claudeVoiceRests.Delete(selected.ID)
 			logging.SetGinCPATraceID(c, selected.EnsureIndex())
-			return upstream, 0
+			return upstream, release, 0
 		}
+		release()
 		if ctx.Err() != nil {
 			closeHandshakeBody(response, "claude voice cancelled")
-			return nil, 0
+			return nil, nil, 0
 		}
 		status = http.StatusBadGateway
 		rest := claudeVoiceRest
@@ -128,5 +165,5 @@ func (h *Handler) dialClaudeVoice(ctx context.Context, c *gin.Context, path stri
 		h.claudeVoiceRests.Store(selected.ID, time.Now().Add(rest))
 		log.WithField("status", status).Warn("claude voice: an account was refused, trying the next one")
 	}
-	return nil, status
+	return nil, nil, status
 }
