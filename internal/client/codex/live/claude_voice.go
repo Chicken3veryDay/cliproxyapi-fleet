@@ -38,13 +38,14 @@ type claudeVoiceConnections struct {
 }
 
 // take counts one more connection. Unless evenIfBusy is set, it does not when there is one already.
-// The returned function has to be called once the connection is over.
-func (o *claudeVoiceConnections) take(path, authID string, evenIfBusy bool) (func(), bool) {
+// The returned function has to be called once the connection is over. It is nil if none was counted.
+func (o *claudeVoiceConnections) take(path, authID string, evenIfBusy bool) (release func(), busy bool) {
 	key := path + "|" + authID
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.open[key] > 0 && !evenIfBusy {
-		return nil, false
+	busy = o.open[key] > 0
+	if busy && !evenIfBusy {
+		return nil, busy
 	}
 	if o.open == nil {
 		o.open = make(map[string]int)
@@ -56,7 +57,7 @@ func (o *claudeVoiceConnections) take(path, authID string, evenIfBusy bool) (fun
 		if o.open[key]--; o.open[key] <= 0 {
 			delete(o.open, key)
 		}
-	}), true
+	}), busy
 }
 
 // HandleClaudeVoice relays Claude's own speech recognition ("listen") or voice ("speak") through one
@@ -111,14 +112,15 @@ func (h *Handler) dialClaudeVoice(ctx context.Context, c *gin.Context, path stri
 	status := http.StatusServiceUnavailable
 	except := make(map[string]struct{}) // Refused just now or a while ago, or busy.
 	var busy []string
-	evenIfBusy := false
+	looks := 0 // At the busy accounts. One may have become free by the second look.
 	for dials := 0; dials < claudeVoiceAttempts; {
 		selected, errSelect := h.authManager.SelectAuthByKindExcept(ctx, "claude", "", auth.AuthKindOAuth, coreexecutor.Options{Headers: liveSelectionHeaders(c)}, except)
 		if (errSelect != nil || selected == nil) && len(busy) > 0 {
 			for _, id := range busy {
 				delete(except, id)
 			}
-			busy, evenIfBusy = nil, true
+			busy = nil
+			looks++
 			continue
 		}
 		if errSelect != nil && len(except) == 0 {
@@ -144,8 +146,8 @@ func (h *Handler) dialClaudeVoice(ctx context.Context, c *gin.Context, path stri
 		if words := strings.TrimSpace(c.GetHeader("x-config-keyterms")); words != "" {
 			request.Header.Set("x-config-keyterms", words)
 		}
-		release, free := h.claudeVoiceOpen.take(path, selected.ID, evenIfBusy)
-		if !free {
+		release, isBusy := h.claudeVoiceOpen.take(path, selected.ID, looks > 1)
+		if release == nil {
 			busy = append(busy, selected.ID)
 			continue
 		}
@@ -175,7 +177,7 @@ func (h *Handler) dialClaudeVoice(ctx context.Context, c *gin.Context, path stri
 			}
 		}
 		closeHandshakeBody(response, "claude voice rejected")
-		if !evenIfBusy { // Or else the reason may only be its other connection.
+		if !isBusy { // Or else the reason may only be its other connection.
 			h.claudeVoiceRests.Store(selected.ID, time.Now().Add(rest))
 		}
 		log.WithField("status", status).Warn("claude voice: an account was refused, trying the next one")

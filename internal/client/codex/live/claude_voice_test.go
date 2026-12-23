@@ -264,3 +264,57 @@ func TestHandleClaudeVoiceRefusedBecauseBusyIsNotLeftAlone(t *testing.T) {
 	}
 	_ = next.Close()
 }
+
+// While one account refuses, another one that was busy becomes free.
+func TestHandleClaudeVoiceNoticesAnAccountThatBecameFree(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, freed := range []string{"b", "a"} {
+		t.Run(freed, func(t *testing.T) {
+			manager := auth.NewManager(nil, &auth.FillFirstSelector{}, nil)
+			manager.RegisterExecutor(&claudeCaptureExecutor{})
+			for _, name := range []string{"a", "b", "c"} {
+				if _, errRegister := manager.Register(context.Background(), &auth.Auth{
+					ID: name, Provider: "claude", Status: auth.StatusActive,
+					Metadata: map[string]any{"access_token": name},
+				}); errRegister != nil {
+					t.Fatal(errRegister)
+				}
+			}
+			handler := NewHandler(manager, nil)
+			release := map[string]func(){}
+			for _, name := range []string{"a", "b"} {
+				release[name], _ = handler.claudeVoiceOpen.take(claudeVoicePaths["speak"], name, false)
+				defer release[name]()
+			}
+			asked := make(chan string, 16)
+			upstreamServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				name := strings.TrimPrefix(request.Header.Get("Authorization"), "Bearer ")
+				asked <- name
+				if name == "c" {
+					release[freed]()
+				}
+				writer.Header().Set("Retry-After", "120")
+				writer.WriteHeader(http.StatusTooManyRequests)
+			}))
+			defer upstreamServer.Close()
+			handler.claudeVoiceBaseURL = "ws" + strings.TrimPrefix(upstreamServer.URL, "http")
+			router := gin.New()
+			router.GET("/v1/claude/voice/:service", handler.HandleClaudeVoice)
+			server := httptest.NewServer(router)
+			defer server.Close()
+			_, _, errDial := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/claude/voice/speak", nil)
+			if errDial == nil {
+				t.Fatal("it was not refused")
+			}
+			if first, second := <-asked, <-asked; first != "c" || second != freed {
+				t.Errorf("asked %s and then %s, want c and then %s", first, second, freed)
+			}
+			for _, name := range []string{"a", "b", "c"} {
+				_, rests := handler.claudeVoiceRests.Load(name)
+				if want := name == "c" || name == freed; rests != want {
+					t.Errorf("%s is left alone: %v, want %v", name, rests, want)
+				}
+			}
+		})
+	}
+}
