@@ -101,23 +101,34 @@ func (h *Handler) HandleClaudeVoice(c *gin.Context) {
 // dialClaudeVoice goes on to the next account when one is refused. That says nothing about whether
 // the account can still serve models, so the shared scheduler is not told, and only voice leaves the
 // account alone for a while. An account without an open connection to the service goes first. The
-// returned function has to be called once the connection is over. Without a connection it returns the status to answer with, or 0 when the
-// client has been answered already.
+// returned function has to be called once the connection is over. Without a connection it returns the
+// status to answer with, or 0 when the client has been answered already.
 func (h *Handler) dialClaudeVoice(ctx context.Context, c *gin.Context, path string) (*websocket.Conn, func(), int) {
 	query := c.Request.URL.Query()
 	query.Del("key")
 	query.Del("auth_token")
 	upstreamURL := h.claudeVoiceBaseURL + path + "?" + query.Encode()
 	status := http.StatusServiceUnavailable
-	for attempt := range claudeVoiceAttempts {
-		selected, errSelect := h.authManager.SelectAuthByKind(ctx, "claude", "", auth.AuthKindOAuth, coreexecutor.Options{Headers: liveSelectionHeaders(c)})
-		if errSelect != nil {
+	except := make(map[string]struct{}) // Refused just now or a while ago, or busy.
+	var busy []string
+	evenIfBusy := false
+	for dials := 0; dials < claudeVoiceAttempts; {
+		selected, errSelect := h.authManager.SelectAuthByKindExcept(ctx, "claude", "", auth.AuthKindOAuth, coreexecutor.Options{Headers: liveSelectionHeaders(c)}, except)
+		if (errSelect != nil || selected == nil) && len(busy) > 0 {
+			for _, id := range busy {
+				delete(except, id)
+			}
+			busy, evenIfBusy = nil, true
+			continue
+		}
+		if errSelect != nil && len(except) == 0 {
 			writeSelectionError(c, errSelect)
 			return nil, nil, 0
 		}
-		if selected == nil {
-			return nil, nil, http.StatusServiceUnavailable
+		if errSelect != nil || selected == nil {
+			return nil, nil, status
 		}
+		except[selected.ID] = struct{}{}
 		if until, resting := h.claudeVoiceRests.Load(selected.ID); resting && time.Now().Before(until.(time.Time)) {
 			continue
 		}
@@ -133,10 +144,12 @@ func (h *Handler) dialClaudeVoice(ctx context.Context, c *gin.Context, path stri
 		if words := strings.TrimSpace(c.GetHeader("x-config-keyterms")); words != "" {
 			request.Header.Set("x-config-keyterms", words)
 		}
-		release, free := h.claudeVoiceOpen.take(path, selected.ID, attempt >= claudeVoiceAttempts/2)
+		release, free := h.claudeVoiceOpen.take(path, selected.ID, evenIfBusy)
 		if !free {
+			busy = append(busy, selected.ID)
 			continue
 		}
+		dials++
 		dialer := newProxyAwareSidebandDialer(h.currentConfig(), selected)
 		dialer.HandshakeTimeout = claudeVoiceHandshakeTimeout
 		upstream, response, errDial := dialer.DialContext(ctx, upstreamURL, request.Header)
@@ -162,7 +175,9 @@ func (h *Handler) dialClaudeVoice(ctx context.Context, c *gin.Context, path stri
 			}
 		}
 		closeHandshakeBody(response, "claude voice rejected")
-		h.claudeVoiceRests.Store(selected.ID, time.Now().Add(rest))
+		if !evenIfBusy { // Or else the reason may only be its other connection.
+			h.claudeVoiceRests.Store(selected.ID, time.Now().Add(rest))
+		}
 		log.WithField("status", status).Warn("claude voice: an account was refused, trying the next one")
 	}
 	return nil, nil, status

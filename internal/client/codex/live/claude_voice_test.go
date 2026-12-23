@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -126,6 +127,12 @@ func TestHandleClaudeVoice(t *testing.T) {
 }
 
 func TestHandleClaudeVoicePrefersAnAccountWithoutAConnection(t *testing.T) {
+	for name, selector := range map[string]auth.Selector{"takes turns": nil, "fills the first": &auth.FillFirstSelector{}} {
+		t.Run(name, func(t *testing.T) { testClaudeVoicePrefersFreeAccount(t, selector) })
+	}
+}
+
+func testClaudeVoicePrefersFreeAccount(t *testing.T, selector auth.Selector) {
 	gin.SetMode(gin.TestMode)
 	accounts := make(chan string, 16)
 	upstreamServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -140,7 +147,7 @@ func TestHandleClaudeVoicePrefersAnAccountWithoutAConnection(t *testing.T) {
 	}))
 	defer upstreamServer.Close()
 
-	manager := auth.NewManager(nil, nil, nil)
+	manager := auth.NewManager(nil, selector, nil)
 	manager.RegisterExecutor(&claudeCaptureExecutor{})
 	for _, name := range []string{"one", "two"} {
 		if _, errRegister := manager.Register(context.Background(), &auth.Auth{
@@ -171,7 +178,6 @@ func TestHandleClaudeVoicePrefersAnAccountWithoutAConnection(t *testing.T) {
 	}
 
 	held, busy := open("speak")
-	// The selector takes turns, so without the count every second one would go to the busy account.
 	for range 4 {
 		connection, used := open("speak")
 		if used == busy {
@@ -200,4 +206,61 @@ func TestHandleClaudeVoicePrefersAnAccountWithoutAConnection(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+func TestHandleClaudeVoiceRefusedBecauseBusyIsNotLeftAlone(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var open atomic.Int32
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if open.Add(1) > 1 {
+			open.Add(-1)
+			writer.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		defer open.Add(-1)
+		upgrader := websocket.Upgrader{}
+		connection, errUpgrade := upgrader.Upgrade(writer, request, nil)
+		if errUpgrade != nil {
+			return
+		}
+		defer func() { _ = connection.Close() }()
+		_, _, _ = connection.ReadMessage()
+	}))
+	defer upstreamServer.Close()
+
+	manager := auth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(&claudeCaptureExecutor{})
+	if _, errRegister := manager.Register(context.Background(), &auth.Auth{
+		ID: "only", Provider: "claude", Status: auth.StatusActive,
+		Metadata: map[string]any{"access_token": "token"},
+	}); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	handler := NewHandler(manager, nil)
+	handler.claudeVoiceBaseURL = "ws" + strings.TrimPrefix(upstreamServer.URL, "http")
+	router := gin.New()
+	router.GET("/v1/claude/voice/:service", handler.HandleClaudeVoice)
+	server := httptest.NewServer(router)
+	defer server.Close()
+	target := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/claude/voice/speak"
+
+	first, _, errDial := websocket.DefaultDialer.Dial(target, nil)
+	if errDial != nil {
+		t.Fatal(errDial)
+	}
+	_, response, errDial := websocket.DefaultDialer.Dial(target, nil)
+	if errDial == nil || response == nil || response.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("a second connection: got %v, %v", response, errDial)
+	}
+	_ = first.Close()
+	for deadline := time.Now().Add(5 * time.Second); open.Load() > 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the first connection was not closed")
+		}
+	}
+	next, _, errDial := websocket.DefaultDialer.Dial(target, nil)
+	if errDial != nil {
+		t.Fatalf("the account was left alone although it is free again: %v", errDial)
+	}
+	_ = next.Close()
 }
