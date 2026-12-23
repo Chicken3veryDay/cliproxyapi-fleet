@@ -76,6 +76,7 @@ type Handler struct {
 	sessions             *sessionStore
 	clientSecrets        *clientSecretStore
 	sidebandAPIBaseURL   string
+	claudeVoiceBaseURL   string
 	mediaRelayMu         sync.RWMutex
 	mediaRelay           mediaRelayFactory
 	mediaRelayErr        error
@@ -92,6 +93,7 @@ func NewHandler(authManager *auth.Manager, cfg *config.Config) *Handler {
 		sessions:           newSessionStore(),
 		clientSecrets:      newClientSecretStore(),
 		sidebandAPIBaseURL: defaultSidebandAPIBaseURL,
+		claudeVoiceBaseURL: claudeVoiceBaseURL,
 	}
 	if errUpdate := handler.UpdateConfig(cfg); errUpdate != nil {
 		log.WithError(errUpdate).Error("failed to configure Codex Live media relay")

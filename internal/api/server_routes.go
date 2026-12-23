@@ -102,6 +102,7 @@ func (s *Server) setupRoutes() {
 		v1.POST("/alpha/search", s.codexAlphaSearch)
 		v1.POST("/live", s.codexLiveHandler.Handle)
 		v1.GET("/live/:call_id", s.codexLiveHandler.HandleSideband)
+		v1.GET("/claude/voice/:service", s.codexLiveHandler.HandleClaudeVoice)
 		v1.GET("/concurrency", s.concurrencyStatus)
 		s.devinBridgeHandler.Register(v1.Group("/devin"))
 	}
