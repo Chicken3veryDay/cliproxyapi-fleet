@@ -1173,7 +1173,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 		var streamResult *cliproxyexecutor.StreamResult
 		errStream := errIntercept
 		if errStream == nil {
-			streamResult, errStream = m.executeStreamWithConcurrencySlot(attemptCtx, executor, auth, provider, execReq, execOpts, &executionSeq)
+			streamResult, errStream = m.executeStreamOnCredential(attemptCtx, executor, auth, provider, execReq, execOpts, &executionSeq)
 		}
 		syncActiveAuth()
 		errStream = normalizeSubscriptionTransport(attemptCtx, auth, errStream)
@@ -1211,7 +1211,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 					attemptCtx = startAttempt(execCtx)
 					startRetry := time.Now()
 					attemptStart = startRetry
-					streamResult, errStream = m.executeStreamWithConcurrencySlot(attemptCtx, executor, auth, provider, execReq, execOpts, &executionSeq)
+					streamResult, errStream = m.executeStreamOnCredential(attemptCtx, executor, auth, provider, execReq, execOpts, &executionSeq)
 					syncActiveAuth()
 					errStream = normalizeSubscriptionTransport(attemptCtx, auth, errStream)
 					errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
@@ -1310,7 +1310,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			abandonAttempt(streamResult)
 			attemptCtx = startAttempt(requeueCtx)
 			attemptStart = time.Now()
-			streamResult, errStream = m.executeStreamWithConcurrencySlot(attemptCtx, executor, auth, provider, execReq, execOpts, &executionSeq)
+			streamResult, errStream = m.executeStreamOnCredential(attemptCtx, executor, auth, provider, execReq, execOpts, &executionSeq)
 			syncActiveAuth()
 			errStream = normalizeSubscriptionTransport(attemptCtx, auth, errStream)
 			streamResult, errStream = validateStreamResult(streamResult, errStream)
@@ -1349,7 +1349,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 					attemptCtx = startAttempt(execCtx)
 					startRetry := time.Now()
 					attemptStart = startRetry
-					retryStream, retryErr := m.executeStreamWithConcurrencySlot(attemptCtx, executor, auth, provider, execReq, execOpts, &executionSeq)
+					retryStream, retryErr := m.executeStreamOnCredential(attemptCtx, executor, auth, provider, execReq, execOpts, &executionSeq)
 					syncActiveAuth()
 					retryErr = normalizeSubscriptionTransport(attemptCtx, auth, retryErr)
 					retryErr = markUpstreamExecutionAttemptFromContext(attemptCtx, retryErr)

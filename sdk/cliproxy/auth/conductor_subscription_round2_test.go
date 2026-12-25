@@ -42,10 +42,10 @@ func TestHubPaidBillingErrorHidden(t *testing.T) {
 				t.Run(operation+"/after subscription transport failure", func(t *testing.T) {
 					failure := codexTransportFailures()["protocol error"]
 					m, executor, call := newHubFallbackTest(t, operation, "codex", 1, "sub", "paid")
-					executor.failures["sub"] = []error{failure, failure}
+					executor.failures["sub"] = withSameCredentialRetry(operation, failure, failure)
 					executor.failures["paid"] = []error{billing}
 					assertBillingHidden(t, call())
-					assertHubAuthCalls(t, executor, "sub", "sub", "paid")
+					assertHubAuthCalls(t, executor, append(withSameCredentialRetry(operation, "sub", "sub"), "paid")...)
 					if paid, _ := m.GetByID(executor.authIDs["paid"]); paid.Quota.Reason != "credential_quota" {
 						t.Fatalf("paid key quota = %+v, want a credential-wide billing cooldown", paid.Quota)
 					}

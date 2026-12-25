@@ -27,16 +27,17 @@ func TestHubUnrelatedRouteCannotDeferPaidKey(t *testing.T) {
 	}
 	e.providers = []string{"codex", "openai-compatible-extra"}
 	quota := &Error{HTTPStatus: http.StatusTooManyRequests, Message: `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}`}
-	e.failures["sub"] = []error{io.EOF, quota}
+	e.failures["sub"] = []error{io.EOF, io.EOF, quota}
 	e.failures["extra"] = []error{io.EOF, io.EOF, io.EOF, io.EOF}
 	if err := call(); err != nil {
 		t.Fatal(err)
 	}
-	// Affinity can select either route first in the second round.
-	if len(e.calls) == 5 && e.calls[2] == "extra" {
-		assertHubAuthCalls(t, e, "sub", "extra", "extra", "sub", "paid")
+	// The lost connection is retried once on the bound subscription. Affinity can
+	// select either route first in the second round.
+	if len(e.calls) == 6 && e.calls[3] == "extra" {
+		assertHubAuthCalls(t, e, "sub", "sub", "extra", "extra", "sub", "paid")
 	} else {
-		assertHubAuthCalls(t, e, "sub", "extra", "sub", "extra", "paid")
+		assertHubAuthCalls(t, e, "sub", "sub", "extra", "sub", "extra", "paid")
 	}
 }
 

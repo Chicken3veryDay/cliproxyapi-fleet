@@ -1205,6 +1205,7 @@ type requestAuthIDSet struct {
 	signedRequestMaterial   bool
 	allowOrdinaryFailover   bool
 	skipAntigravityMaterial bool
+	sameCredentialRetried   bool
 }
 
 func (s *requestAuthIDSet) add(authID string) {
@@ -2198,7 +2199,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			var resp cliproxyexecutor.Response
 			errExec := errIntercept
 			if errExec == nil {
-				resp, errExec = m.executeWithConcurrencySlot(execCtx, executor, auth, provider, execReq, execOpts, &executionSeq)
+				resp, errExec = m.executeOnCredential(execCtx, executor, auth, provider, execReq, execOpts, &executionSeq)
 			}
 			syncActiveAuth()
 			errExec = normalizeSubscriptionTransport(execCtx, auth, errExec)
@@ -2227,7 +2228,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
 					attemptStart = startRetry
-					resp, errExec = m.executeWithConcurrencySlot(execCtx, executor, auth, provider, execReq, execOpts, &executionSeq)
+					resp, errExec = m.executeOnCredential(execCtx, executor, auth, provider, execReq, execOpts, &executionSeq)
 					syncActiveAuth()
 					errExec = normalizeSubscriptionTransport(execCtx, auth, errExec)
 					errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)

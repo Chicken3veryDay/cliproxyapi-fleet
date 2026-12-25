@@ -42,11 +42,12 @@ func TestHubSubscriptionBeforePaid(t *testing.T) {
 			})
 			t.Run("exhaust budget then recover affinity", func(t *testing.T) {
 				m, executor, call := newHubFallbackTest(t, operation, "claude", 2, "sub", "paid")
-				executor.failures["sub"] = []error{tlsFailure, io.EOF, tlsFailure}
+				executor.failures["sub"] = withSameCredentialRetry[error](operation, tlsFailure, io.EOF, tlsFailure)
 				if err := call(); err != nil {
 					t.Fatal(err)
 				}
-				assertHubAuthCalls(t, executor, "sub", "sub", "sub", "paid")
+				want := append(withSameCredentialRetry(operation, "sub", "sub", "sub"), "paid")
+				assertHubAuthCalls(t, executor, want...)
 				if operation != "count" {
 					if bound, state := m.LookupSessionAffinity("claude", executor.model, hubFallbackSessionID); bound == nil || bound.ID != executor.authIDs["sub"] {
 						t.Fatalf("affinity after temporary fallback = %v, want subscription (%s)", state, executor.authIDs["sub"])
@@ -55,7 +56,7 @@ func TestHubSubscriptionBeforePaid(t *testing.T) {
 				if err := call(); err != nil {
 					t.Fatal(err)
 				}
-				assertHubAuthCalls(t, executor, "sub", "sub", "sub", "paid", "sub")
+				assertHubAuthCalls(t, executor, append(want, "sub")...)
 				assertNoCooldown(t, m, executor.authIDs["sub"], executor.model)
 			})
 			t.Run("override a cached paid binding", func(t *testing.T) {
@@ -68,20 +69,20 @@ func TestHubSubscriptionBeforePaid(t *testing.T) {
 			})
 			t.Run("try peer before retrying", func(t *testing.T) {
 				_, executor, call := newHubFallbackTest(t, operation, "claude", 1, "sub", "sub-peer", "paid")
-				executor.failures["sub"] = []error{tlsFailure}
+				executor.failures["sub"] = withSameCredentialRetry[error](operation, tlsFailure)
 				if err := call(); err != nil {
 					t.Fatal(err)
 				}
-				assertHubAuthCalls(t, executor, "sub", "sub-peer")
+				assertHubAuthCalls(t, executor, append(withSameCredentialRetry(operation, "sub"), "sub-peer")...)
 			})
 			t.Run("preserve subscription error", func(t *testing.T) {
 				_, executor, call := newHubFallbackTest(t, operation, "claude", 1, "sub", "paid")
-				executor.failures["sub"] = []error{tlsFailure, tlsFailure}
+				executor.failures["sub"] = withSameCredentialRetry[error](operation, tlsFailure, tlsFailure)
 				executor.failures["paid"] = []error{anthropicBilling}
 				if err := call(); err != tlsFailure {
 					t.Fatalf("terminal error = %v, want subscription error", err)
 				}
-				assertHubAuthCalls(t, executor, "sub", "sub", "paid")
+				assertHubAuthCalls(t, executor, append(withSameCredentialRetry(operation, "sub", "sub"), "paid")...)
 			})
 			for _, tc := range []struct {
 				name     string
@@ -151,13 +152,13 @@ func TestHubCodexSubscriptionBeforePaid(t *testing.T) {
 			t.Run("billing error stays hidden", func(t *testing.T) {
 				failure := codexTransportFailures()["protocol error"]
 				m, executor, call := newHubFallbackTest(t, operation, "codex", 1, "sub", "paid")
-				executor.failures["sub"] = []error{failure, failure}
+				executor.failures["sub"] = withSameCredentialRetry(operation, failure, failure)
 				executor.failures["paid"] = []error{billing}
 				err := call()
 				if err == nil || strings.Contains(err.Error(), noCredits) || strings.Contains(err.Error(), "insufficient_quota") {
 					t.Fatalf("terminal error = %v, want the subscription's error", err)
 				}
-				assertHubAuthCalls(t, executor, "sub", "sub", "paid")
+				assertHubAuthCalls(t, executor, append(withSameCredentialRetry(operation, "sub", "sub"), "paid")...)
 				if paid, _ := m.GetByID(executor.authIDs["paid"]); !paid.Quota.Exceeded {
 					t.Fatalf("paid key not cooled after billing exhaustion: %+v", paid.Quota)
 				}
@@ -198,6 +199,16 @@ func TestHubCodexSubscriptionBeforePaid(t *testing.T) {
 			})
 		})
 	}
+}
+
+// withSameCredentialRetry extends a subscription's per-round script by the one
+// extra attempt a session-bound request gets after losing its connection. Token
+// counting has no prompt cache to protect and gets none.
+func withSameCredentialRetry[T any](operation string, rounds ...T) []T {
+	if operation == "count" {
+		return rounds
+	}
+	return append([]T{rounds[0]}, rounds...)
 }
 
 type fakeClaudeFastTransportError struct{ error }
