@@ -70,12 +70,12 @@ func TestHubPaidServesWhenRetriedSubscriptionCools(t *testing.T) {
 	for _, operation := range []string{"execute", "stream", "count"} {
 		t.Run(operation, func(t *testing.T) {
 			m, executor, call := newHubFallbackTest(t, operation, "codex", 3, "sub", "paid")
-			executor.failures["sub"] = []error{io.EOF, quota}
+			executor.failures["sub"] = withSameCredentialRetry(operation, io.EOF, error(quota))
 			start := time.Now()
 			if err := call(); err != nil {
 				t.Fatal(err)
 			}
-			assertHubAuthCalls(t, executor, "sub", "sub", "paid")
+			assertHubAuthCalls(t, executor, append(withSameCredentialRetry(operation, "sub", "sub"), "paid")...)
 			if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 				t.Fatalf("request waited %v for a cooling subscription", elapsed)
 			}
@@ -92,11 +92,11 @@ func TestHubProviderAliasRetriesSubscription(t *testing.T) {
 		t.Run(operation, func(t *testing.T) {
 			_, executor, call := newHubFallbackTest(t, operation, "kimi", 1, "sub", "paid")
 			executor.providers = []string{"kimi.com"}
-			executor.failures["sub"] = []error{io.EOF}
+			executor.failures["sub"] = withSameCredentialRetry(operation, io.EOF)
 			if err := call(); err != nil {
 				t.Fatal(err)
 			}
-			assertHubAuthCalls(t, executor, "sub", "sub")
+			assertHubAuthCalls(t, executor, withSameCredentialRetry(operation, "sub", "sub")...)
 		})
 	}
 }

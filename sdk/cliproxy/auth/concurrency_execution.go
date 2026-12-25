@@ -209,7 +209,11 @@ func (m *Manager) concurrencyRequeue(ctx context.Context, slot *concurrencySlot,
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return queue.sleep(ctx, delay) == nil
+	if queue.sleep(ctx, delay) != nil {
+		return false
+	}
+	forgetUpstreamAnswer(ctx)
+	return true
 }
 
 // restampAfterWait gives a request that held a place in the queue a new

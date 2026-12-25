@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"slices"
 	"strings"
@@ -16,8 +17,10 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -29,7 +32,7 @@ type scriptedCall struct {
 	err       error
 	responded bool // the upstream sent a status and headers before err
 	chunks    []cliproxyexecutor.StreamChunk
-	run       func() error
+	run       func(ctx context.Context) error
 }
 
 type scriptedExecutor struct {
@@ -52,7 +55,7 @@ func (e *scriptedExecutor) next(ctx context.Context, auth *Auth) scriptedCall {
 		logging.SetResponseHeaders(ctx, http.Header{"Request-Id": {"req_1"}})
 	}
 	if call.run != nil {
-		call.err = call.run()
+		call.err = call.run(ctx)
 	}
 	return call
 }
@@ -200,6 +203,18 @@ func (c corruptingConn) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 
+func postOnce(ctx context.Context, client *http.Client, target string, size int) error {
+	req, errRequest := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(make([]byte, size)))
+	if errRequest != nil {
+		return errRequest
+	}
+	resp, errDo := client.Do(req)
+	if errDo != nil {
+		return errDo
+	}
+	return resp.Body.Close()
+}
+
 func TestSameCredentialRetryRecoversConnectionLoss(t *testing.T) {
 	forEachExecutionPath(t, func(t *testing.T, stream bool) {
 		f := newSameCredentialRetryFixture(t, true, 3)
@@ -224,12 +239,8 @@ func TestSameCredentialRetryRecoversConnectionLoss(t *testing.T) {
 		}
 		defer transport.CloseIdleConnections()
 		client := &http.Client{Transport: transport}
-		post := scriptedCall{run: func() error {
-			resp, errPost := client.Post(server.URL, "application/json", bytes.NewReader(make([]byte, 1<<20)))
-			if errPost != nil {
-				return errPost
-			}
-			return resp.Body.Close()
+		post := scriptedCall{run: func(ctx context.Context) error {
+			return postOnce(ctx, client, server.URL, 1<<20)
 		}}
 
 		f.executor.setScript(post, post)
@@ -305,7 +316,7 @@ func TestSameCredentialRetrySkipsOtherFailures(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			forEachExecutionPath(t, func(t *testing.T, stream bool) {
-				f := newSameCredentialRetryFixture(t, true, 0)
+				f := newSameCredentialRetryFixture(t, true, 1)
 				f.executor.setScript(tc.call)
 				if _, errCall := f.call(context.Background(), stream); errCall != nil {
 					t.Fatalf("call: %v", errCall)
@@ -316,7 +327,7 @@ func TestSameCredentialRetrySkipsOtherFailures(t *testing.T) {
 	}
 	t.Run("no session binding", func(t *testing.T) {
 		forEachExecutionPath(t, func(t *testing.T, stream bool) {
-			f := newSameCredentialRetryFixture(t, false, 0)
+			f := newSameCredentialRetryFixture(t, false, 1)
 			f.executor.setScript(scriptedCall{err: badRecordMACError()})
 			if _, errCall := f.call(context.Background(), stream); errCall != nil {
 				t.Fatalf("call: %v", errCall)
@@ -324,6 +335,126 @@ func TestSameCredentialRetrySkipsOtherFailures(t *testing.T) {
 			f.wantCalls(t, f.bound, f.other)
 		})
 	})
+}
+
+// The executor recorded no headers in these cases, but the upstream answered.
+func TestSameCredentialRetryNotAfterUnrecordedAnswer(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		switch r.URL.Path {
+		case "/reject":
+			w.WriteHeader(http.StatusUnsupportedMediaType)
+		case "/drop":
+			panic(http.ErrAbortHandler)
+		}
+	}))
+	defer server.Close()
+	cases := map[string]func(ctx context.Context) error{
+		"undecodable 200": func(ctx context.Context) error {
+			if errPost := postOnce(ctx, server.Client(), server.URL, 1); errPost != nil {
+				return errPost
+			}
+			return io.ErrUnexpectedEOF
+		},
+		"plain resend lost after 415": func(ctx context.Context) error {
+			if errPost := postOnce(ctx, server.Client(), server.URL+"/reject", 1); errPost != nil {
+				return errPost
+			}
+			return postOnce(ctx, server.Client(), server.URL+"/drop", 1)
+		},
+	}
+	for name, run := range cases {
+		t.Run(name, func(t *testing.T) {
+			forEachExecutionPath(t, func(t *testing.T, stream bool) {
+				f := newSameCredentialRetryFixture(t, true, 1)
+				f.executor.setScript(scriptedCall{run: run})
+				if _, errCall := f.call(context.Background(), stream); errCall != nil {
+					t.Fatalf("call: %v", errCall)
+				}
+				f.wantCalls(t, f.bound, f.other)
+			})
+		})
+	}
+}
+
+func TestSameCredentialRetryAfterConcurrencyRequeue(t *testing.T) {
+	refused := scriptedCall{responded: true, run: func(ctx context.Context) error {
+		if trace := httptrace.ContextClientTrace(ctx); trace != nil {
+			trace.GotFirstResponseByte()
+		}
+		return slotFullError()
+	}}
+	refusedInStream := scriptedCall{responded: true, chunks: []cliproxyexecutor.StreamChunk{{Err: slotFullError()}}}
+	cases := []struct {
+		name    string
+		stream  bool
+		refusal scriptedCall
+	}{
+		{name: "execute", refusal: refused},
+		{name: "stream", stream: true, refusal: refused},
+		{name: "stream bootstrap", stream: true, refusal: refusedInStream},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSameCredentialRetryFixture(t, true, 1)
+			enabled := true
+			f.manager.SetConfig(&internalconfig.Config{ConcurrencyQueue: internalconfig.ConcurrencyQueueConfig{
+				Enabled:      &enabled,
+				InitialLimit: 2,
+				Providers:    map[string]internalconfig.ConcurrencyQueueProviderConfig{"claude": {Enabled: &enabled, InitialLimit: 2}},
+			}})
+			f.manager.SetConcurrencyClock(time.Now, func(time.Duration) <-chan time.Time {
+				elapsed := make(chan time.Time, 1)
+				elapsed <- time.Now()
+				return elapsed
+			})
+			f.executor.setScript(tc.refusal, scriptedCall{err: badRecordMACError()})
+			if _, errCall := f.call(context.Background(), tc.stream); errCall != nil {
+				t.Fatalf("call: %v", errCall)
+			}
+			f.wantCalls(t, f.bound, f.bound, f.bound)
+		})
+	}
+}
+
+func TestSameCredentialRetryRespectsZeroRequestRetry(t *testing.T) {
+	forEachExecutionPath(t, func(t *testing.T, stream bool) {
+		f := newSameCredentialRetryFixture(t, true, 0)
+		f.executor.setScript(scriptedCall{err: badRecordMACError()})
+		if _, errCall := f.call(context.Background(), stream); errCall != nil {
+			t.Fatalf("call: %v", errCall)
+		}
+		f.wantCalls(t, f.bound, f.other)
+	})
+}
+
+func TestSameCredentialRetryNeverOnPaidKey(t *testing.T) {
+	for _, operation := range []string{"execute", "stream"} {
+		t.Run(operation, func(t *testing.T) {
+			m, e, call := newHubFallbackTest(t, operation, "codex", 0, "sub", "paid")
+			paid, _ := m.GetByID(e.authIDs["paid"])
+			paid.Metadata["request_retry"] = 1
+			if _, errUpdate := m.Update(context.Background(), paid); errUpdate != nil {
+				t.Fatal(errUpdate)
+			}
+			// The session moves to the paid key while the subscription cools down.
+			e.failures["sub"] = []error{&Error{HTTPStatus: http.StatusTooManyRequests, Message: `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}`}}
+			if errCall := call(); errCall != nil {
+				t.Fatalf("first call: %v", errCall)
+			}
+			if bound, _ := m.LookupSessionAffinity("codex", e.model, hubFallbackSessionID); bound == nil || bound.ID != paid.ID {
+				t.Fatalf("session bound to %v, want the paid key", bound)
+			}
+			hook := setupTestLoggerHook(t)
+			e.failures["paid"] = []error{badRecordMACError()}
+			_ = call()
+			for _, entry := range hook.AllEntries() {
+				if strings.Contains(entry.Message, "retrying once on the same credential") {
+					t.Fatalf("paid key was sent twice: %s", entry.Message)
+				}
+			}
+		})
+	}
 }
 
 func TestSameCredentialRetryNotAfterFirstStreamedByte(t *testing.T) {
@@ -343,7 +474,7 @@ func TestSameCredentialRetryCanceled(t *testing.T) {
 				f := newSameCredentialRetryFixture(t, true, 3)
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
-				canceled := scriptedCall{run: func() error {
+				canceled := scriptedCall{run: func(context.Context) error {
 					cancel()
 					return badRecordMACError()
 				}}

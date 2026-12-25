@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http/httptrace"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
@@ -20,6 +22,7 @@ const sameCredentialRetryMaxDialTime = time.Second
 // credential: another credential would have to write the session's whole prompt
 // cache again. A second failure goes through the normal failover.
 func (m *Manager) executeOnCredential(ctx context.Context, executor ProviderExecutor, auth *Auth, provider string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, executionSeq *uint64) (cliproxyexecutor.Response, error) {
+	ctx = withUpstreamAnswerTrace(ctx)
 	started := time.Now()
 	resp, errExec := m.executeWithConcurrencySlot(ctx, executor, auth, provider, req, opts, executionSeq)
 	if !m.claimSameCredentialRetry(ctx, auth, provider, req.Model, opts, time.Since(started), errExec) {
@@ -32,6 +35,7 @@ func (m *Manager) executeOnCredential(ctx context.Context, executor ProviderExec
 // executeStreamOnCredential is executeOnCredential for streams. Only a failure
 // to open the stream is repeated, never one delivered through its chunks.
 func (m *Manager) executeStreamOnCredential(ctx context.Context, executor ProviderExecutor, auth *Auth, provider string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, executionSeq *uint64) (*cliproxyexecutor.StreamResult, error) {
+	ctx = withUpstreamAnswerTrace(ctx)
 	started := time.Now()
 	result, errStream := m.executeStreamWithConcurrencySlot(ctx, executor, auth, provider, req, opts, executionSeq)
 	if !m.claimSameCredentialRetry(ctx, auth, provider, req.Model, opts, time.Since(started), errStream) {
@@ -48,9 +52,15 @@ func (m *Manager) claimSameCredentialRetry(ctx context.Context, auth *Auth, prov
 	if err == nil || ctx == nil || ctx.Err() != nil || auth == nil || m.HomeEnabled() {
 		return false
 	}
-	// Response headers mean the upstream answered. A reused upstream websocket
-	// (execution session) records none, so its failures cannot be told apart.
-	if len(logging.GetResponseHeaders(ctx)) > 0 || sessionMetadataString(opts.Metadata, cliproxyexecutor.ExecutionSessionMetadataKey) != "" {
+	// Every send on a paid key costs money, and a request-retry of 0 asks for a
+	// single send.
+	defaultRetry, _, _ := m.retrySettings()
+	if isPaidKey(auth) || EffectiveRequestRetryLimit(auth, defaultRetry) <= 0 {
+		return false
+	}
+	// A reused upstream websocket (execution session) shows no sign of an
+	// answer, so its failures cannot be told apart.
+	if upstreamAnswered(ctx) || sessionMetadataString(opts.Metadata, cliproxyexecutor.ExecutionSessionMetadataKey) != "" {
 		return false
 	}
 	err = normalizeSubscriptionTransport(ctx, auth, err)
@@ -78,6 +88,34 @@ func (m *Manager) claimSameCredentialRetry(ctx context.Context, auth *Auth, prov
 	return true
 }
 
+type upstreamAnsweredContextKey struct{}
+
+// withUpstreamAnswerTrace lets upstreamAnswered see the first response byte of
+// every HTTP request sent with ctx. Executors record response headers only
+// later, and not at all for a response they fail to decode or replace.
+func withUpstreamAnswerTrace(ctx context.Context) context.Context {
+	answered := new(atomic.Bool)
+	ctx = context.WithValue(ctx, upstreamAnsweredContextKey{}, answered)
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotFirstResponseByte: func() { answered.Store(true) },
+	})
+}
+
+// upstreamAnswered also checks the recorded headers, the only sign of an answer
+// from executors that do not use an HTTP client, such as the AI Studio relay.
+func upstreamAnswered(ctx context.Context) bool {
+	answered, _ := ctx.Value(upstreamAnsweredContextKey{}).(*atomic.Bool)
+	return (answered != nil && answered.Load()) || len(logging.GetResponseHeaders(ctx)) > 0
+}
+
+// forgetUpstreamAnswer clears the answer to an attempt that is sent again.
+func forgetUpstreamAnswer(ctx context.Context) {
+	if answered, _ := ctx.Value(upstreamAnsweredContextKey{}).(*atomic.Bool); answered != nil {
+		answered.Store(false)
+	}
+	logging.SetResponseHeaders(ctx, nil)
+}
+
 func (s *requestAuthIDSet) claimSameCredentialRetry() bool {
 	if s == nil {
 		return false
@@ -94,7 +132,7 @@ func (s *requestAuthIDSet) claimSameCredentialRetry() bool {
 // isRepeatableConnectionLoss reports a transport failure that is worth one more
 // immediate attempt. Timeouts and slow dials are not: the client already waited.
 func isRepeatableConnectionLoss(err error, elapsed time.Duration) bool {
-	if !isTransientTransportError(err) || isRequestInvalidError(err) || cliproxyexecutor.IsUpstreamWebsocketTurnError(err) {
+	if !isTransientTransportError(err) || isRequestInvalidError(err) {
 		return false
 	}
 	// Matched by text because url.Error hides a wrapped error's Timeout().
@@ -110,7 +148,8 @@ func isRepeatableConnectionLoss(err error, elapsed time.Duration) bool {
 
 // authForFreshConnection turns off the connection pool an API key may have opted
 // into, so the retry cannot pick up another idle, possibly dead connection.
-// OAuth credentials never pool.
+// Transports that executors share between credentials ignore the setting; they
+// drop the connection that failed but may reuse another idle one.
 func authForFreshConnection(auth *Auth) *Auth {
 	if auth.ProxyConnectionPool == nil {
 		return auth

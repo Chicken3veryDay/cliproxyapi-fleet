@@ -32,12 +32,12 @@ func TestHubSubscriptionBeforePaid(t *testing.T) {
 		t.Run(operation, func(t *testing.T) {
 			t.Run("retry subscription", func(t *testing.T) {
 				m, executor, call := newHubFallbackTest(t, operation, "claude", 1, "sub", "paid")
-				executor.failures["sub"] = []error{fakeClaudeFastTransportError{tlsFailure}}
+				executor.failures["sub"] = withSameCredentialRetry[error](operation, fakeClaudeFastTransportError{tlsFailure})
 				executor.failures["paid"] = []error{anthropicBilling}
 				if err := call(); err != nil {
 					t.Fatal(err)
 				}
-				assertHubAuthCalls(t, executor, "sub", "sub")
+				assertHubAuthCalls(t, executor, withSameCredentialRetry(operation, "sub", "sub")...)
 				assertNoCooldown(t, m, executor.authIDs["sub"], executor.model)
 			})
 			t.Run("exhaust budget then recover affinity", func(t *testing.T) {

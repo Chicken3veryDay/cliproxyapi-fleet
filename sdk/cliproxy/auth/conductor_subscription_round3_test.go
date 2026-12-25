@@ -58,7 +58,7 @@ func TestHubDeferredPaidKeyKeepsItsRetry(t *testing.T) {
 						t.Fatal(errUpdate)
 					}
 					quota := &Error{HTTPStatus: http.StatusTooManyRequests, Message: `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}`}
-					e.failures["sub"] = []error{io.EOF, quota}
+					e.failures["sub"] = withSameCredentialRetry(operation, io.EOF, error(quota))
 					e.failures["paid"] = []error{io.EOF}
 					if !paidRecovers {
 						e.failures["paid"] = append(e.failures["paid"], io.EOF)
@@ -66,7 +66,7 @@ func TestHubDeferredPaidKeyKeepsItsRetry(t *testing.T) {
 					if err := call(); paidRecovers && err != nil || !paidRecovers && !errors.Is(err, io.EOF) {
 						t.Errorf("request error = %v, want successful paid retry = %v", err, paidRecovers)
 					}
-					assertHubAuthCalls(t, e, "sub", "sub", "paid", "paid")
+					assertHubAuthCalls(t, e, append(withSameCredentialRetry(operation, "sub", "sub"), "paid", "paid")...)
 				})
 			}
 		})
