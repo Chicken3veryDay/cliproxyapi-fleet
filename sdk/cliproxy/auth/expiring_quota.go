@@ -6,8 +6,8 @@ const (
 	// expiringQuotaMinLeft: closer to the reset than this, too little can still be
 	// spent to repay rebuilding a session's prompt cache.
 	expiringQuotaMinLeft = time.Hour
-	// expiringQuotaMinRemaining is the long-window share that makes a move worthwhile.
-	expiringQuotaMinRemaining = 0.10
+	// expiringQuotaMaxLongUsed: with less than a tenth of the long window left, a move is not worthwhile.
+	expiringQuotaMaxLongUsed = 0.90
 	// expiringQuotaMaxShortUsed leaves short-window room, so moved sessions do not
 	// exhaust the target at once and get sent back with a cold cache.
 	expiringQuotaMaxShortUsed = 0.50
@@ -35,10 +35,10 @@ func expiringQuotaTarget(bound *Auth, available []*Auth, within time.Duration, n
 		}
 		long, short := auth.Quota.resetWindows.long, auth.Quota.resetWindows.short
 		if !long.usedKnown || long.at.After(deadline) || long.at.Before(now.Add(expiringQuotaMinLeft)) ||
-			1-long.used < expiringQuotaMinRemaining {
+			long.used > expiringQuotaMaxLongUsed {
 			continue
 		}
-		if short.at.After(now) && (!short.usedKnown || short.used >= expiringQuotaMaxShortUsed) {
+		if short.at.IsZero() || (short.at.After(now) && (!short.usedKnown || short.used >= expiringQuotaMaxShortUsed)) {
 			continue
 		}
 		if target == nil || long.at.Before(target.Quota.resetWindows.long.at) ||

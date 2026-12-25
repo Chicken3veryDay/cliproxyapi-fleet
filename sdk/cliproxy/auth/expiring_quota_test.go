@@ -28,6 +28,10 @@ func TestExpiringQuotaTarget(t *testing.T) {
 	unknownUse.Quota.resetWindows.long.usedKnown = false
 	staleShort := claudeSubscription("t", now, 15*time.Hour, 0.04, 0.99)
 	staleShort.Quota.resetWindows.short.at = now.Add(-time.Minute)
+	noShort := claudeSubscription("t", now, 15*time.Hour, 0.04, 0)
+	noShort.Quota.resetWindows.short = quotaWindowReset{}
+	shortUseUnknown := claudeSubscription("t", now, 15*time.Hour, 0.04, 0)
+	shortUseUnknown.Quota.resetWindows.short.usedKnown = false
 	paid := claudeSubscription("t", now, 15*time.Hour, 0.04, 0)
 	paid.Metadata = nil
 	paid.Attributes = map[string]string{"api_key": "test", "priority": "-1"}
@@ -48,6 +52,10 @@ func TestExpiringQuotaTarget(t *testing.T) {
 		{"little quota left", bound, []*Auth{claudeSubscription("t", now, 15*time.Hour, 0.95, 0)}, day, ""},
 		{"short window half used", bound, []*Auth{claudeSubscription("t", now, 15*time.Hour, 0.04, 0.5)}, day, ""},
 		{"short window already reset", bound, []*Auth{staleShort}, day, "t"},
+		{"exactly a tenth left", bound, []*Auth{claudeSubscription("t", now, 15*time.Hour, 0.90, 0)}, day, "t"},
+		{"short window never seen", bound, []*Auth{noShort}, day, ""},
+		{"short window usage unknown", bound, []*Auth{shortUseUnknown}, day, ""},
+		{"equal resets pick the lower id", bound, []*Auth{claudeSubscription("b", now, 15*time.Hour, 0.04, 0), claudeSubscription("a", now, 15*time.Hour, 0.04, 0)}, day, "a"},
 		{"unknown usage", bound, []*Auth{unknownUse}, day, ""},
 		{"paid key", bound, []*Auth{paid}, day, ""},
 		{"other provider", bound, []*Auth{codex}, day, ""},
@@ -104,6 +112,17 @@ func TestSessionAffinityMovesToExpiringQuotaOnce(t *testing.T) {
 		check(t, pick(bound, busy), "target")
 		// After its weekly reset neither account is expiring.
 		check(t, pick(bound, claudeSubscription("target", now, 7*24*time.Hour, 0, 0)), "target")
+	})
+	t.Run("pinned request keeps the binding", func(t *testing.T) {
+		selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{TTL: time.Hour, RebindExpiringWithin: 24 * time.Hour})
+		t.Cleanup(selector.Stop)
+		for _, auths := range [][]*Auth{{bound}, {bound, target}} {
+			opts := cliproxyexecutor.Options{Headers: http.Header{"X-Session-Id": []string{"thread-1"}}, Metadata: map[string]any{cliproxyexecutor.PinnedAuthMetadataKey: bound.ID}}
+			got, errPick := selector.Pick(context.Background(), "mixed", model, opts, auths)
+			if errPick != nil || got == nil || got.ID != bound.ID {
+				t.Fatalf("Pick() = %v, %v", got, errPick)
+			}
+		}
 	})
 	t.Run("disabled keeps the binding", func(t *testing.T) {
 		pick := setup(t, SessionAffinityConfig{})

@@ -1929,6 +1929,9 @@ func NewSessionAffinitySelectorWithConfig(cfg SessionAffinityConfig) *SessionAff
 	return selector
 }
 
+// RebindExpiringWithin reports the configured expiring-quota window; zero means disabled.
+func (s *SessionAffinitySelector) RebindExpiringWithin() time.Duration { return s.rebindExpiringWithin }
+
 func (s *SessionAffinitySelector) now() time.Time {
 	if s != nil && s.cache != nil {
 		return s.cache.now()
@@ -2492,7 +2495,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	if cacheHit {
 		for _, auth := range available {
 			if auth.ID == cachedAuthID {
-				if !s.rebindNeverForModel(model) {
+				if !s.rebindNeverForModel(model) && pinnedAuthIDFromMetadata(opts.Metadata) == "" {
 					if target := expiringQuotaTarget(auth, available, s.rebindExpiringWithin, now); target != nil {
 						if opts.Metadata != nil {
 							opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
