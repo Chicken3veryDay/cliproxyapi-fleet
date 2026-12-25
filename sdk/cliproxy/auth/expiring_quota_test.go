@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"testing"
 	"time"
 
@@ -53,7 +54,7 @@ func TestExpiringQuotaTarget(t *testing.T) {
 		{"short window half used", bound, []*Auth{claudeSubscription("t", now, 15*time.Hour, 0.04, 0.5)}, day, ""},
 		{"short window already reset", bound, []*Auth{staleShort}, day, "t"},
 		{"exactly a tenth left", bound, []*Auth{claudeSubscription("t", now, 15*time.Hour, 0.90, 0)}, day, "t"},
-		{"short window never seen", bound, []*Auth{noShort}, day, ""},
+		{"no short limit", bound, []*Auth{noShort}, day, "t"},
 		{"short window usage unknown", bound, []*Auth{shortUseUnknown}, day, ""},
 		{"equal resets pick the lower id", bound, []*Auth{claudeSubscription("b", now, 15*time.Hour, 0.04, 0), claudeSubscription("a", now, 15*time.Hour, 0.04, 0)}, day, "a"},
 		{"unknown usage", bound, []*Auth{unknownUse}, day, ""},
@@ -134,4 +135,19 @@ func TestSessionAffinityMovesToExpiringQuotaOnce(t *testing.T) {
 		check(t, pick(bound), "bound")
 		check(t, pick(bound, target), "bound")
 	})
+}
+
+// Some subscriptions report only a weekly window. They must still receive sessions.
+func TestExpiringQuotaTarget_WeeklyOnlyHeaders(t *testing.T) {
+	now := time.Now()
+	target := claudeSubscription("t", now, 0, 0, 0)
+	target.Quota.resetWindows = quotaResetWindows{}
+	target.Quota.resetWindows.observe("claude", map[string]string{
+		"Anthropic-Ratelimit-Unified-7d-Utilization": "0.06",
+		"Anthropic-Ratelimit-Unified-7d-Reset":       strconv.FormatInt(now.Add(15*time.Hour).Unix(), 10),
+	}, now)
+	bound := claudeSubscription("bound", now, 100*time.Hour, 0.2, 0.2)
+	if got := expiringQuotaTarget(bound, []*Auth{bound, target}, 24*time.Hour, now); got != target {
+		t.Fatalf("target = %v, want the weekly-only subscription", got)
+	}
 }

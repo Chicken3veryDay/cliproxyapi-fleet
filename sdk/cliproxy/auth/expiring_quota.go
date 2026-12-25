@@ -18,8 +18,8 @@ const (
 // duration with quota left, or nil to stay. The earliest reset wins.
 //
 // A session never leaves an account whose own quota is expiring, so it moves at
-// most once per reset unless the target runs out of quota. Unknown windows never
-// cause a move.
+// most once per reset unless the target runs out of quota. An unknown long window
+// never causes a move.
 func expiringQuotaTarget(bound *Auth, available []*Auth, within time.Duration, now time.Time) *Auth {
 	if within <= 0 || !isClaudeSubscription(bound) {
 		return nil
@@ -38,7 +38,9 @@ func expiringQuotaTarget(bound *Auth, available []*Auth, within time.Duration, n
 			long.used > expiringQuotaMaxLongUsed {
 			continue
 		}
-		if short.at.IsZero() || (short.at.After(now) && (!short.usedKnown || short.used >= expiringQuotaMaxShortUsed)) {
+		// Both windows come from the same response, so a known long window without a short one
+		// means the subscription has no short limit.
+		if short.at.After(now) && (!short.usedKnown || short.used >= expiringQuotaMaxShortUsed) {
 			continue
 		}
 		if target == nil || long.at.Before(target.Quota.resetWindows.long.at) ||
