@@ -57,12 +57,13 @@ type configCommit struct {
 }
 
 type routingRuntimeState struct {
-	strategy                      string
-	sessionAffinity               bool
-	sessionAffinityTTL            time.Duration
-	sessionAffinitySubagents      bool
-	sessionAffinityRebindOn       string
-	sessionAffinityRebindOnModels []string
+	strategy                            string
+	sessionAffinity                     bool
+	sessionAffinityTTL                  time.Duration
+	sessionAffinitySubagents            bool
+	sessionAffinityRebindOn             string
+	sessionAffinityRebindOnModels       []string
+	sessionAffinityRebindExpiringWithin time.Duration
 }
 
 func (s routingRuntimeState) sameSelectorConfigExceptRebindOnModels(other routingRuntimeState) bool {
@@ -70,7 +71,8 @@ func (s routingRuntimeState) sameSelectorConfigExceptRebindOnModels(other routin
 		s.sessionAffinity == other.sessionAffinity &&
 		s.sessionAffinityTTL == other.sessionAffinityTTL &&
 		s.sessionAffinitySubagents == other.sessionAffinitySubagents &&
-		s.sessionAffinityRebindOn == other.sessionAffinityRebindOn
+		s.sessionAffinityRebindOn == other.sessionAffinityRebindOn &&
+		s.sessionAffinityRebindExpiringWithin == other.sessionAffinityRebindExpiringWithin
 }
 
 func (s routingRuntimeState) equal(other routingRuntimeState) bool {
@@ -111,6 +113,9 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
 		case coreauth.SessionAffinityRebindOnNever:
 			state.sessionAffinityRebindOn = coreauth.SessionAffinityRebindOnNever
 		}
+		if parsed, errParse := time.ParseDuration(strings.TrimSpace(cfg.Routing.SessionAffinityRebindExpiringWithin)); errParse == nil && parsed > 0 {
+			state.sessionAffinityRebindExpiringWithin = parsed
+		}
 		state.sessionAffinityRebindOnModels = coreauth.NormalizeSessionAffinityRebindOnModels(cfg.Routing.SessionAffinityRebindOnModels)
 	}
 	return state
@@ -141,11 +146,12 @@ func newRoutingSelectorWithExisting(state routingRuntimeState, existing coreauth
 	if state.sessionAffinity {
 		subagents := state.sessionAffinitySubagents
 		affinity := coreauth.NewSessionAffinitySelectorWithConfig(coreauth.SessionAffinityConfig{
-			Fallback:         selector,
-			TTL:              state.sessionAffinityTTL,
-			SubagentAffinity: &subagents,
-			RebindOn:         state.sessionAffinityRebindOn,
-			RebindOnModels:   state.sessionAffinityRebindOnModels,
+			Fallback:             selector,
+			TTL:                  state.sessionAffinityTTL,
+			SubagentAffinity:     &subagents,
+			RebindOn:             state.sessionAffinityRebindOn,
+			RebindOnModels:       state.sessionAffinityRebindOnModels,
+			RebindExpiringWithin: state.sessionAffinityRebindExpiringWithin,
 		})
 		if previous, ok := existing.(*coreauth.SessionAffinitySelector); ok {
 			affinity.AdoptBindings(previous)

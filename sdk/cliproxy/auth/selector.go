@@ -1388,19 +1388,20 @@ func availabilityBlock(unavailable, quotaExceeded bool, nextRetryAfter, nextReco
 // It extracts session ID from multiple sources and maintains session-to-auth
 // mappings with automatic failover when the bound auth becomes unavailable.
 type SessionAffinitySelector struct {
-	fallback            Selector
-	cache               *SessionCache
-	persist             *sessionAffinityPersistence
-	matcher             *cliproxysession.MerklePrefixMatcher
-	subagentAffinity    bool
-	rebindOnQuotaOnly   bool
-	rebindOnNever       bool
-	rebindOnNeverModels atomic.Pointer[SessionRebindModels]
-	startedAtMu         sync.RWMutex
-	startedAt           time.Time
-	startedAtOverridden bool
-	ttl                 time.Duration
-	lifecycle           atomic.Int32
+	fallback             Selector
+	cache                *SessionCache
+	persist              *sessionAffinityPersistence
+	matcher              *cliproxysession.MerklePrefixMatcher
+	subagentAffinity     bool
+	rebindOnQuotaOnly    bool
+	rebindOnNever        bool
+	rebindOnNeverModels  atomic.Pointer[SessionRebindModels]
+	rebindExpiringWithin time.Duration
+	startedAtMu          sync.RWMutex
+	startedAt            time.Time
+	startedAtOverridden  bool
+	ttl                  time.Duration
+	lifecycle            atomic.Int32
 }
 
 const (
@@ -1884,6 +1885,9 @@ type SessionAffinityConfig struct {
 	SubagentAffinity *bool
 	RebindOn         string
 	RebindOnModels   []string
+	// RebindExpiringWithin moves a session to a Claude subscription whose long quota
+	// window resets within this duration with quota left. Zero disables it.
+	RebindExpiringWithin time.Duration
 }
 
 // NewSessionAffinitySelector creates a new session-aware selector.
@@ -1909,15 +1913,16 @@ func NewSessionAffinitySelectorWithConfig(cfg SessionAffinityConfig) *SessionAff
 	rebindMode := normalizeSessionAffinityRebindOn(cfg.RebindOn)
 	cache := NewSessionCache(cfg.TTL)
 	selector := &SessionAffinitySelector{
-		fallback:          cfg.Fallback,
-		cache:             cache,
-		persist:           newSessionAffinityPersistence(cfg.TTL),
-		matcher:           cliproxysession.NewMerklePrefixMatcher(cfg.TTL),
-		subagentAffinity:  subagentAffinity,
-		rebindOnQuotaOnly: rebindMode == SessionAffinityRebindOnQuota,
-		rebindOnNever:     rebindMode == SessionAffinityRebindOnNever,
-		startedAt:         cache.now(),
-		ttl:               cfg.TTL,
+		fallback:             cfg.Fallback,
+		cache:                cache,
+		persist:              newSessionAffinityPersistence(cfg.TTL),
+		matcher:              cliproxysession.NewMerklePrefixMatcher(cfg.TTL),
+		subagentAffinity:     subagentAffinity,
+		rebindOnQuotaOnly:    rebindMode == SessionAffinityRebindOnQuota,
+		rebindOnNever:        rebindMode == SessionAffinityRebindOnNever,
+		rebindExpiringWithin: cfg.RebindExpiringWithin,
+		startedAt:            cache.now(),
+		ttl:                  cfg.TTL,
 	}
 	cache.protectModel = selector.isPerModelRebindNever
 	selector.SetRebindOnModels(cfg.RebindOnModels)
@@ -2487,6 +2492,16 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	if cacheHit {
 		for _, auth := range available {
 			if auth.ID == cachedAuthID {
+				if !s.rebindNeverForModel(model) {
+					if target := expiringQuotaTarget(auth, available, s.rebindExpiringWithin, now); target != nil {
+						if opts.Metadata != nil {
+							opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
+						}
+						bind(target.ID, true, true)
+						entry.Infof("session-affinity: moved to expiring quota | session=%s from=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), auth.ID, target.ID, provider, model)
+						return s.pickWithAffinityReservation(ctx, provider, model, opts, available, target, &reservation)
+					}
+				}
 				if cachedCrossAccount && opts.Metadata != nil {
 					opts.Metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 				}

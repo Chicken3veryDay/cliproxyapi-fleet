@@ -143,6 +143,7 @@ routing:
   session-affinity: true
   session-affinity-ttl: "-5s"
   session-affinity-rebind-on: "sometimes"
+  session-affinity-rebind-expiring-within: "-1h"
   cooldown:
     status-code: 200
 api-keys:
@@ -196,6 +197,7 @@ api-keys:
 		"invalid_routing_strategy",
 		"invalid_session_affinity_ttl",
 		"invalid_session_affinity_rebind_on",
+		"invalid_session_affinity_rebind_expiring_within",
 		"invalid_cooldown_status_code",
 		"invalid_base_url",
 		"invalid_fingerprint_profile",
