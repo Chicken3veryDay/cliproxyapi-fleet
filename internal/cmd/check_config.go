@@ -315,6 +315,17 @@ func validateRoutingAndRoutes(cfg *config.Config, report *CheckConfigReport) Che
 		}
 	}
 
+	if within := strings.TrimSpace(cfg.Routing.SessionAffinityRebindExpiringWithin); within != "" {
+		if parsed, errParse := time.ParseDuration(within); errParse != nil || parsed <= 0 {
+			report.Errors = append(report.Errors, CheckConfigDiagnostic{
+				Stage:   "routing",
+				Code:    "invalid_session_affinity_rebind_expiring_within",
+				Field:   "routing.session-affinity-rebind-expiring-within",
+				Message: "invalid routing.session-affinity-rebind-expiring-within: expected a positive Go duration",
+			})
+		}
+	}
+
 	if rebind := strings.ToLower(strings.TrimSpace(cfg.Routing.SessionAffinityRebindOn)); rebind != "" {
 		switch rebind {
 		case coreauth.SessionAffinityRebindOnAny, coreauth.SessionAffinityRebindOnQuota, coreauth.SessionAffinityRebindOnNever:

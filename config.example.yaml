@@ -314,6 +314,10 @@ routing:
   # Empty by default. Ignored when routing.session-affinity is false.
   # session-affinity-rebind-on-models:
   #   - "claude-fable-5-2"
+  # Move an established session to a Claude subscription whose weekly quota resets within this
+  # duration with quota left, so the quota is used before it expires. Each move rebuilds that
+  # session's prompt cache. Disabled when empty. Ignored when routing.session-affinity is false.
+  # session-affinity-rebind-expiring-within: "24h"
 
   # When true, unprefixed model requests only use credentials without a prefix (except when prefix == model name).
   force-model-prefix: false

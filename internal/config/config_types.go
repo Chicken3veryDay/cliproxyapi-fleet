@@ -918,6 +918,12 @@ type RoutingConfig struct {
 	// Matching ignores case and thinking suffixes (e.g. "claude-fable-5-2(high)" matches
 	// "claude-fable-5-2"). Empty by default. Ignored when SessionAffinity is false.
 	SessionAffinityRebindOnModels []string `yaml:"session-affinity-rebind-on-models,omitempty" json:"session-affinity-rebind-on-models,omitempty"`
+
+	// SessionAffinityRebindExpiringWithin moves an established session to a Claude subscription
+	// whose weekly quota resets within this duration (e.g. "24h") with quota left, so the quota is
+	// used before it expires. Each move rebuilds that session's prompt cache. Models under the
+	// "never" rebind policy stay put. Empty (default) disables it. Ignored when SessionAffinity is false.
+	SessionAffinityRebindExpiringWithin string `yaml:"session-affinity-rebind-expiring-within,omitempty" json:"session-affinity-rebind-expiring-within,omitempty"`
 }
 
 // OAuthModelAlias defines a model ID alias for a specific channel.
