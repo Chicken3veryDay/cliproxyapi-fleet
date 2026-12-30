@@ -328,6 +328,12 @@ func OptimizeCodexMultiAgentV2RequestForAuthDoc(doc *ojson.Doc, ctx context.Cont
 	return optimized
 }
 
+// RewriteCodexPlaintextAgentMessagesDoc moves plain text out of agent_message
+// encrypted_content parts for control frames that skip the request optimization.
+func RewriteCodexPlaintextAgentMessagesDoc(doc *ojson.Doc) {
+	_, _ = multiagentv2.RewriteCodexPlaintextAgentMessagesDocWithItems(doc, nil)
+}
+
 // OptimizeCodexMultiAgentV2RequestForAuthDocWithItems behaves like
 // OptimizeCodexMultiAgentV2RequestForAuthDoc while reusing and maintaining
 // inputItems to avoid re-materializing doc's input array.

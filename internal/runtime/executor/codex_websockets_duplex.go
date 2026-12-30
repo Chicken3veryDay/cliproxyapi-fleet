@@ -749,6 +749,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					}
 					steerDoc := ojson.NewDoc(steerReq.Payload)
 					helps.StripCodexSessionInstructionMarker(steerDoc, opts.SourceFormat)
+					helps.RewriteCodexPlaintextAgentMessagesDoc(steerDoc)
 					if codexUseSIWCForRequest(ctx, auth, steerHeaders) {
 						thinking.StripConfigurationUpdatesDoc(steerDoc)
 					}
@@ -789,8 +790,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					}
 					metadataMu.Unlock()
 					// Control frames bypass response.create translations and built-in defaults.
-					// Except for SIWC configuration_update stripping, unknown fields and unsupported
-					// input are left to upstream validation.
+					// Except for SIWC configuration_update stripping and plain-text agent messages,
+					// unknown fields and unsupported input are left to upstream validation.
 					if !cliproxyexecutor.WebsocketAuthEnabled(streamCtx, auth.ID) {
 						fail(fmt.Errorf("websocket credential is no longer enabled"))
 						return

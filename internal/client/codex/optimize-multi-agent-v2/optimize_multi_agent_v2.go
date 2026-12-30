@@ -1222,6 +1222,7 @@ func isPlaintextAgentMessage(value string) bool {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
 		case r == '-', r == '_', r == '+', r == '/', r == '=':
+		case r == '\r', r == '\n': // line-wrapped base64
 		default:
 			return true
 		}

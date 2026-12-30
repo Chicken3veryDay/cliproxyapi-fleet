@@ -199,7 +199,7 @@ func TestCodexExecutorIsCompatConvertsAgentMessage(t *testing.T) {
 				if message.Get("role").String() != tt.wantRole {
 					t.Fatalf("input.1.role = %q, want %q; body=%s", message.Get("role").String(), tt.wantRole, upstreamBody)
 				}
-				if message.Get("content.1.type").String() != "input_text" || message.Get("content.1.text").String() != "delegated task" {
+				if message.Get("content.1.type").String() != "input_text" || message.Get("content.1.text").String() != "gAAAAABpDelegatedTaskCiphertextForTests0123456789abcdefghijklmnopqrstuvwxyz==" {
 					t.Fatalf("compat conversion did not normalize content: %s", upstreamBody)
 				}
 				return
@@ -635,7 +635,7 @@ func codexSpawnAgentTestPayload() []byte {
 			"recipient":"/root/worker",
 			"content":[
 				{"type":"input_text","text":"Payload:\n"},
-				{"type":"encrypted_content","encrypted_content":"delegated task"}
+				{"type":"encrypted_content","encrypted_content":"gAAAAABpDelegatedTaskCiphertextForTests0123456789abcdefghijklmnopqrstuvwxyz=="}
 			],
 			"internal_chat_message_metadata_passthrough":{"turn_id":"turn_1"}
 		}]
@@ -670,7 +670,7 @@ func assertCodexSpawnAgentRequestMessage(t *testing.T, payload []byte, enabled b
 		t.Fatalf("Codex executor changed agent message metadata: %s", payload)
 	}
 	if enabled {
-		if message.Get("content.1.type").String() != "input_text" || message.Get("content.1.text").String() != "delegated task" {
+		if message.Get("content.1.type").String() != "input_text" || message.Get("content.1.text").String() != "gAAAAABpDelegatedTaskCiphertextForTests0123456789abcdefghijklmnopqrstuvwxyz==" {
 			t.Fatalf("Codex executor did not normalize agent message content: %s", payload)
 		}
 		if message.Get("content.1.encrypted_content").Exists() {
@@ -678,7 +678,7 @@ func assertCodexSpawnAgentRequestMessage(t *testing.T, payload []byte, enabled b
 		}
 		return
 	}
-	if message.Get("content.1.type").String() != "encrypted_content" || message.Get("content.1.encrypted_content").String() != "delegated task" {
+	if message.Get("content.1.type").String() != "encrypted_content" || message.Get("content.1.encrypted_content").String() != "gAAAAABpDelegatedTaskCiphertextForTests0123456789abcdefghijklmnopqrstuvwxyz==" {
 		t.Fatalf("disabled optimization changed agent message content: %s", payload)
 	}
 }

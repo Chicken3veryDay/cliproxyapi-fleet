@@ -486,10 +486,15 @@ func TestOptimizeCodexMultiAgentV2RequestForAuthMovesPlaintextAgentMessagesToTex
 			}
 		})
 	}
-	t.Run("ciphertext", func(t *testing.T) {
-		part := convert(t, ciphertext)
-		if part.Get("type").String() != "encrypted_content" || part.Get("encrypted_content").String() != ciphertext || part.Get("text").Exists() {
-			t.Fatalf("ciphertext changed: %s", part.Raw)
-		}
-	})
+	for name, value := range map[string]string{
+		"ciphertext":         ciphertext,
+		"wrapped ciphertext": ciphertext[:76] + "\r\n" + ciphertext[76:],
+	} {
+		t.Run(name, func(t *testing.T) {
+			part := convert(t, value)
+			if part.Get("type").String() != "encrypted_content" || part.Get("encrypted_content").String() != value || part.Get("text").Exists() {
+				t.Fatalf("ciphertext changed: %s", part.Raw)
+			}
+		})
+	}
 }
