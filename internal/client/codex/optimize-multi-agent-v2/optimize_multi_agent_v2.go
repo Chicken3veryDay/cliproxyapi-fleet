@@ -1215,19 +1215,19 @@ const minAgentMessageCiphertextLen = 38
 
 // isPlaintextAgentMessage reports whether value cannot be base64 ciphertext.
 func isPlaintextAgentMessage(value string) bool {
-	if len(value) < minAgentMessageCiphertextLen {
-		return true
-	}
+	encoded := 0
 	for _, r := range value {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+			encoded++
 		case r == '-', r == '_', r == '+', r == '/', r == '=':
+			encoded++
 		case r == '\r', r == '\n': // line-wrapped base64
 		default:
 			return true
 		}
 	}
-	return false
+	return encoded < minAgentMessageCiphertextLen
 }
 
 func rewriteCodexAgentMessageContentInItemSliceDoc(doc *ojson.Doc, items []ojson.Result, eligible func(string) bool) bool {

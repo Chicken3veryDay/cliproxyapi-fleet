@@ -475,6 +475,7 @@ func TestOptimizeCodexMultiAgentV2RequestForAuthMovesPlaintextAgentMessagesToTex
 	for name, text := range map[string]string{
 		"sentence":   "All 12 suites pass; the live run is still green.",
 		"one word":   "done",
+		"uuid line":  "123e4567-e89b-12d3-a456-426614174000\r\n",
 		"empty":      "",
 		"no spaces":  "/home/user/results/run-12/report.json:failed(3)",
 		"other text": "проверка завершена без ошибок",
