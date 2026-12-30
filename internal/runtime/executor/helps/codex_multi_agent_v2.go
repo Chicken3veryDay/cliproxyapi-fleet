@@ -339,6 +339,7 @@ func OptimizeCodexMultiAgentV2RequestForAuthDocWithItems(doc *ojson.Doc, inputIt
 		cfg = cfg.ForAPIKey()
 	}
 	inputItems, _ = multiagentv2.RewriteCodexOrphanDelegationInputForConfigDocWithItems(doc, inputItems, ctx, headers, cfg)
+	inputItems, _ = multiagentv2.RewriteCodexPlaintextAgentMessagesDocWithItems(doc, inputItems)
 	var optimized bool
 	inputItems, optimized = multiagentv2.OptimizeCodexMultiAgentV2RequestDocWithItems(doc, inputItems, ctx, headers, cfg)
 	if isCompat {

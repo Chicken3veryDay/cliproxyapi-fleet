@@ -1120,7 +1120,7 @@ func rewriteCodexAgentMessageInputDocWithItems(doc *ojson.Doc, inputItems []ojso
 
 	changed := false
 	if optimizeEnabled {
-		if rewriteCodexAgentMessageContentInItemSliceDoc(doc, items) {
+		if rewriteCodexAgentMessageContentInItemSliceDoc(doc, items, func(string) bool { return true }) {
 			changed = true
 		}
 	}
@@ -1177,6 +1177,10 @@ func rewriteCodexAgentMessageContentDoc(doc *ojson.Doc) bool {
 }
 
 func rewriteCodexAgentMessageContentDocWithItems(doc *ojson.Doc, inputItems []ojson.Result) ([]ojson.Result, bool) {
+	return rewriteCodexAgentMessagePartsDocWithItems(doc, inputItems, func(string) bool { return true })
+}
+
+func rewriteCodexAgentMessagePartsDocWithItems(doc *ojson.Doc, inputItems []ojson.Result, eligible func(string) bool) ([]ojson.Result, bool) {
 	if doc == nil {
 		return inputItems, false
 	}
@@ -1189,14 +1193,43 @@ func rewriteCodexAgentMessageContentDocWithItems(doc *ojson.Doc, inputItems []oj
 		}
 		items = input.Array()
 	}
-	changed := rewriteCodexAgentMessageContentInItemSliceDoc(doc, items)
+	changed := rewriteCodexAgentMessageContentInItemSliceDoc(doc, items, eligible)
 	if !changed && !callerSupplied {
 		return nil, false
 	}
 	return items, changed
 }
 
-func rewriteCodexAgentMessageContentInItemSliceDoc(doc *ojson.Doc, items []ojson.Result) bool {
+// RewriteCodexPlaintextAgentMessagesDocWithItems moves readable text out of the
+// encrypted_content parts of agent_message items and into input_text parts. Models
+// without message encryption write their sub-agent messages there as plain text, and
+// OpenAI rejects the whole request once a thread holding one moves to an OpenAI model.
+// Genuine ciphertext is left alone. It needs no setting: plain text is never valid there.
+func RewriteCodexPlaintextAgentMessagesDocWithItems(doc *ojson.Doc, inputItems []ojson.Result) ([]ojson.Result, bool) {
+	return rewriteCodexAgentMessagePartsDocWithItems(doc, inputItems, isPlaintextAgentMessage)
+}
+
+// minAgentMessageCiphertextLen is below the base64 length of a 12-byte nonce, a
+// 16-byte tag and one byte of data, the smallest authenticated ciphertext.
+const minAgentMessageCiphertextLen = 38
+
+// isPlaintextAgentMessage reports whether value cannot be base64 ciphertext.
+func isPlaintextAgentMessage(value string) bool {
+	if len(value) < minAgentMessageCiphertextLen {
+		return true
+	}
+	for _, r := range value {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '-', r == '_', r == '+', r == '/', r == '=':
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+func rewriteCodexAgentMessageContentInItemSliceDoc(doc *ojson.Doc, items []ojson.Result, eligible func(string) bool) bool {
 	changed := false
 	for itemIndex, item := range items {
 		if strings.TrimSpace(item.Get("type").String()) != "agent_message" {
@@ -1212,7 +1245,7 @@ func rewriteCodexAgentMessageContentInItemSliceDoc(doc *ojson.Doc, items []ojson
 				continue
 			}
 			encryptedContent := part.Get("encrypted_content")
-			if encryptedContent.Type != ojson.String {
+			if encryptedContent.Type != ojson.String || !eligible(encryptedContent.String()) {
 				continue
 			}
 			partPath := fmt.Sprintf("input.%d.content.%d", itemIndex, partIndex)

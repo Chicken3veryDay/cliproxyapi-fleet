@@ -447,3 +447,49 @@ func TestTranslateRequestWithCodexMultiAgentV2_NormalizesCodexToolTypes(t *testi
 		t.Errorf("translated Gemini tool timeout_ms type = %q, want integer; out=%s", got, outGemini)
 	}
 }
+
+func TestOptimizeCodexMultiAgentV2RequestForAuthMovesPlaintextAgentMessagesToText(t *testing.T) {
+	ciphertext := "gAAAAABp" + strings.Repeat("Qx7_-Z", 20) + "=="
+	// The setting is off, as on the live hub, and the client is not a known Codex client.
+	convert := func(t *testing.T, value string) ojson.Result {
+		t.Helper()
+		payload, err := ojson.SetBytes([]byte(`{"model":"gpt-6.3-astra","input":[
+			{"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]},
+			{"type":"agent_message","author":"/root/worker","recipient":"/root","content":[
+				{"type":"input_text","text":"header"},{"type":"encrypted_content","encrypted_content":""}]}]}`),
+			"input.1.content.1.encrypted_content", value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		updated, optimized := OptimizeCodexMultiAgentV2RequestForAuth(context.Background(), http.Header{}, payload, &config.Config{}, nil, false)
+		if optimized {
+			t.Fatal("namespace was renamed with the setting off")
+		}
+		item := ojson.GetBytes(updated, "input.1")
+		if item.Get("type").String() != "agent_message" || item.Get("author").String() != "/root/worker" || item.Get("content.0.text").String() != "header" {
+			t.Fatalf("rest of the item changed: %s", item.Raw)
+		}
+		return item.Get("content.1")
+	}
+
+	for name, text := range map[string]string{
+		"sentence":   "All 12 suites pass; the live run is still green.",
+		"one word":   "done",
+		"empty":      "",
+		"no spaces":  "/home/user/results/run-12/report.json:failed(3)",
+		"other text": "проверка завершена без ошибок",
+	} {
+		t.Run(name, func(t *testing.T) {
+			part := convert(t, text)
+			if part.Get("type").String() != "input_text" || part.Get("text").String() != text || part.Get("encrypted_content").Exists() {
+				t.Fatalf("plain text was not moved: %s", part.Raw)
+			}
+		})
+	}
+	t.Run("ciphertext", func(t *testing.T) {
+		part := convert(t, ciphertext)
+		if part.Get("type").String() != "encrypted_content" || part.Get("encrypted_content").String() != ciphertext || part.Get("text").Exists() {
+			t.Fatalf("ciphertext changed: %s", part.Raw)
+		}
+	})
+}
